@@ -434,8 +434,8 @@ export KUBECONFIG=$KUBECONFIG_DIR/compute.yaml  # sandbox-compute" ]
 
 @test "make up stops at a missing profile before the host check" {
 	local line
-	run sb_make up PROFILE=full
-	failed_with "profile: $ROOT/profiles/full.yaml not found"
+	run sb_make up PROFILE=nothere
+	failed_with "profile: $ROOT/profiles/nothere.yaml not found"
 	for line in "${lines[@]}"; do
 		[[ $line != preflight:* && $line != "ok "* && $line != "warn "* && $line != "FAIL "* ]]
 	done

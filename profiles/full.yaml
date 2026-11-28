@@ -1,0 +1,7 @@
+clusters: [management, storage, compute]
+modules:
+  management: [crds, controllers, loadbalancer, pki, gateway, openbao, objectstore, platform, sizing, messaging-tls, controlplane, placement, neutron, cinder, cinder-rbd, nova, openbao-remote-auth, ceph-keys, remote-compute, hypervisor-fixtures, compute-pool]
+  storage: [block-devices, rook-crds, rook-operator, ceph-cluster, controllers, key-push]
+  compute: [access, controllers, node-prep, trust, libvirt, kvm-node-agent, hypervisor-operator, ceph-libvirt-secret]
+switches:
+  glance: true

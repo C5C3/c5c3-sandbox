@@ -451,11 +451,11 @@ scaffold_attached() {
 		return 1
 	}
 	export -f docker kind
-	# controlplane turns on four switches; storage lists cinder and
-	# cinder-rbd for cinder-backup.
-	for profile in controlplane storage; do
+	# controlplane turns on four switches, full turns on glance; storage and
+	# full list cinder and cinder-rbd for cinder-backup.
+	for profile in controlplane storage full; do
 		export SANDBOX_PROFILE=$profile
-		config_with '.switches["cinder-backup"] = '"$([ "$profile" = storage ] && echo true || echo false)"
+		config_with '.switches["cinder-backup"] = '"$([ "$profile" != controlplane ] && echo true || echo false)"
 		run "$BATS_TEST_TMPDIR/scripts/up.sh"
 		echo "$profile: $output"
 		[ "$status" -eq 1 ]
