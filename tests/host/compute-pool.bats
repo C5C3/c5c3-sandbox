@@ -28,7 +28,7 @@ NODE=sandbox-compute-worker
 # The Secrets the operators deliver to a compute cluster.
 MIRRORS=(controlplane-nova-compute-config controlplane-nova-hypervisor-operator-auth controlplane-nova-metadata-agent-secret)
 # The client sections of the pool that carry cafile.
-SECTIONS=(keystone_authtoken service_user placement neutron glance)
+SECTIONS=(keystone_authtoken service_user placement neutron glance cinder)
 
 sb_make() {
 	make --no-print-directory -C "$ROOT" "$@"
@@ -249,7 +249,7 @@ teardown_file() {
 		jq -c '[.items[].spec.containers[] | select(.name == "metadata-agent") | [.resources.requests.memory, .resources.limits.memory]]')" = '[["768Mi","768Mi"]]' ]
 }
 
-@test "the configuration of the pool on the worker points cafile of the five client sections at ca.crt of the contract and runs the virt type of the host" {
+@test "the configuration of the pool on the worker points cafile of the six client sections at ca.crt of the contract and runs the virt type of the host" {
 	local pod conf section virt=qemu
 	pod=$(kc compute -n openstack get pods -l app.kubernetes.io/name=novacompute,app.kubernetes.io/instance=lab \
 		--field-selector "spec.nodeName=$NODE" -o jsonpath='{.items[0].metadata.name}')
@@ -260,7 +260,7 @@ teardown_file() {
 		[ "$(awk -v s="[$section]" '$0 == s { on = 1; next } /^\[/ { on = 0 } on && $1 == "cafile"' <<<"$conf")" = \
 			"cafile = /etc/nova/compute-config/ca.crt" ]
 	done
-	[ "$(grep -c '^cafile = ' <<<"$conf")" = 5 ]
+	[ "$(grep -c '^cafile = ' <<<"$conf")" = 6 ]
 	if [ -e /dev/kvm ]; then
 		virt=kvm
 	fi
