@@ -70,6 +70,21 @@
 #   compute-console         the noVNC console relays the RFB greeting of the
 #                           server
 #
+# When the ControlPlane also declares ceph1 of type RBD, the four checks of
+# scripts/lib/volume.sh follow compute-console:
+#
+#   volume-attach    sandbox-verify-compute-volume is in-use on the server,
+#                    whose domain opens its image through a monitor on port
+#                    3300 with the libvirt secret of ceph1
+#   volume-marker    the guest writes a marker to the volume and reads it
+#                    back, and the image on sandbox-storage starts with it
+#   volume-rotation  keyGeneration of the CephClient cinder rises by one, the
+#                    new key reaches openstack on sandbox-management and
+#                    sandbox-compute and the libvirt secret, and
+#                    controlplane-cinder-volume-ceph1 rolls
+#   volume-reboot    after a hard reboot the guest of a new boot reads the
+#                    marker within 900 s
+#
 # Last, when spec.namespaceAssignments assigns a namespace on the management
 # cluster, come the five checks of scripts/lib/orders.sh:
 #
@@ -86,8 +101,9 @@
 # verify: <passed> of <total> checks passed, and exits 1 when a check failed.
 # Without a ControlPlane it runs no check and exits 0. It reads the hub,
 # compute-hypervisor also sandbox-compute, and the rbd- checks also
-# sandbox-storage, where rbd-rotation patches a CephClient; it reads no
-# configuration and no profile.
+# sandbox-storage, where rbd-rotation patches a CephClient; the volume
+# checks read and exec on sandbox-compute and patch the CephClient cinder on
+# sandbox-storage. It reads no configuration and no profile.
 # No call passes --insecure or -k: the CLI trusts the CA of the sandbox
 # through OS_CACERT, curl through --cacert, and openssl through -CAfile. A
 # check deletes what an earlier run left of its sandbox-verify
@@ -106,6 +122,8 @@ set -euo pipefail
 . "$SANDBOX_ROOT/scripts/lib/compute.sh"
 # shellcheck source=lib/rbd.sh
 . "$SANDBOX_ROOT/scripts/lib/rbd.sh"
+# shellcheck source=lib/volume.sh
+. "$SANDBOX_ROOT/scripts/lib/volume.sh"
 # shellcheck source=lib/orders.sh
 . "$SANDBOX_ROOT/scripts/lib/orders.sh"
 

@@ -47,7 +47,11 @@ secret() {
 # its merge patch to patch.log. The calls of the RBD checks go to
 # fake_storage, under the names rbd-info, rbd-bench, rbd-ls-backups,
 # export-digest, key-digest, cephclient, patch-cephclient, secret,
-# deployment and rollout. The hub has the CRD, a ControlPlane with the
+# deployment and rollout. The calls of the volume checks go to fake_volume,
+# under the names libvirt-node-pods, libvirt-pods, dumpxml, ceph-secret-log,
+# secret-cinder, cephclient-cinder, patch-cephclient-cinder, marker-read,
+# cinder-key-digest, deployment-volume, deployment-backup and
+# rollout-volume. The hub has the CRD, a ControlPlane with the
 # Keystone hostname of AUTH_URL, the admin password PASSWORD and the CA
 # CA_PEM. kubectl fails like an unreachable server for the call whose file
 # name KUBECTL_FAILS names.
@@ -106,6 +110,18 @@ access_host() {
 		*" -n openstack get secret ceph-client-cinder-backup -o json") file=secret ;;
 		*" -n openstack get deployment controlplane-cinder-backup -o json") file=deployment ;;
 		*" -n openstack rollout status deployment/controlplane-cinder-backup --timeout=300s") file=rollout ;;
+		*" -n openstack get pods -l app.kubernetes.io/name=libvirt --field-selector spec.nodeName="*" -o json") file=libvirt-node-pods ;;
+		*" -n openstack get pods -l app.kubernetes.io/name=libvirt -o json") file=libvirt-pods ;;
+		*" -n openstack exec "*" -c libvirtd -- virsh -c qemu:///system dumpxml "*) file=dumpxml ;;
+		*" -n openstack logs "*" -c ceph-secret") file=ceph-secret-log ;;
+		*" -n openstack get secret ceph-client-cinder -o json") file=secret-cinder ;;
+		*" -n rook-ceph get cephclient cinder -o json") file=cephclient-cinder ;;
+		*" -n rook-ceph patch cephclient cinder --type merge -p "*) file=patch-cephclient-cinder ;;
+		*" -n rook-ceph exec deploy/rook-ceph-tools -- sh -c "*" marker-read volumes/"*) file=marker-read ;;
+		*" -n rook-ceph exec deploy/rook-ceph-tools -- sh -c "*" cinder-key-digest") file=cinder-key-digest ;;
+		*" -n openstack get deployment controlplane-cinder-volume-ceph1 -o json") file=deployment-volume ;;
+		*" -n openstack get deployment controlplane-cinder-backup --ignore-not-found -o json") file=deployment-backup ;;
+		*" -n openstack rollout status deployment/controlplane-cinder-volume-ceph1 --timeout=300s") file=rollout-volume ;;
 		*)
 			echo "unexpected kubectl $*" >&2
 			return 1
@@ -124,12 +140,17 @@ access_host() {
 			fake_storage "$file" "$@"
 			return
 			;;
+		libvirt-* | dumpxml | ceph-secret-log | secret-cinder | cephclient-cinder | patch-cephclient-cinder | marker-read | \
+			cinder-key-digest | deployment-volume | deployment-backup | rollout-volume)
+			fake_volume "$file" "$@"
+			return
+			;;
 		esac
 		if [ -f "$BATS_TEST_TMPDIR/hub/$file" ]; then
 			cat -- "$BATS_TEST_TMPDIR/hub/$file"
 		fi
 	}
-	export -f kind docker kubectl fake_hub fake_apply fake_rotation fake_mint fake_retire fake_delete fake_storage
+	export -f kind docker kubectl fake_hub fake_apply fake_rotation fake_mint fake_retire fake_delete fake_storage fake_volume
 }
 
 # The fake hub of the orders lives in hub/orders/ of the test's directory:
@@ -359,7 +380,21 @@ fake_delete() {
 # with RBD_VOLUME_STATUS and RBD_HOST, the status of the backups
 # sandbox-verify-rbd-backup and sandbox-verify-rbd-rotated with
 # BACKUP_STATUS and ROTATED_STATUS, and the id id-<name> for a backup
-# create. The names do not start with OS_, which verify.sh unsets.
+# create. For the volume checks it copies the file of the --user-data of a
+# server create to user-data.copy, prints the status of
+# sandbox-verify-compute-volume with COMPUTE_VOLUME_STATUS before server add
+# volume and ATTACHED_STATUS after it, by default available and in-use, and
+# after the server delete DETACHING times detaching first, by default
+# never; a show by its name fails as for a volume that does not exist. It
+# prints the domain instance-00000001 on COMPUTE_SERVER_HOST of the server,
+# its status with REBOOT_STATUS, by default ACTIVE, and a server reboot
+# --hard appends to console.log the line of the guest that read the marker,
+# with REBOOT_READ new, by default, in the boot BOOT_TWO, old in the boot
+# BOOT_ONE, other in BOOT_TWO with other bytes, prefix in BOOT_TWO with the
+# start of the marker, or none. With PARTIAL_READ=<n>, the n-th read of
+# the console log after server add volume ends in the middle of its last
+# line, as a read of the serial console can.
+# The names do not start with OS_, which verify.sh unsets.
 #
 # A volume create fails as openstack 6.6.0 does when catalog.json holds no
 # image service, and a volume backup restore fails as it does on its own
@@ -460,7 +495,62 @@ IPV4_ADDRESS}"
 			jq -n --arg status "${COMPUTE_SERVER_STATUS:-ACTIVE}" --arg host "${COMPUTE_SERVER_HOST:-sandbox-compute-worker}" \
 				'{status: $status, "OS-EXT-SRV-ATTR:host": $host}'
 			;;
-		"console log show sandbox-verify-compute-server") cat -- "$BATS_TEST_TMPDIR/console.log" ;;
+		"console log show sandbox-verify-compute-server")
+			n=0
+			if [ -e "$BATS_TEST_TMPDIR/attached" ]; then
+				n=$(($(cat -- "$BATS_TEST_TMPDIR/console-reads" 2>/dev/null || echo 0) + 1))
+				echo "$n" >"$BATS_TEST_TMPDIR/console-reads"
+			fi
+			if [ "$n" = "${PARTIAL_READ:-}" ]; then
+				sed '$ s/-marker\r$/-mar/' "$BATS_TEST_TMPDIR/console.log"
+			else
+				cat -- "$BATS_TEST_TMPDIR/console.log"
+			fi
+			;;
+		"volume show id-sandbox-verify-compute-volume -f value -c status")
+			n=$(cat -- "$BATS_TEST_TMPDIR/detaching" 2>/dev/null || echo 0)
+			if [ -e "$BATS_TEST_TMPDIR/attached" ]; then
+				echo "${ATTACHED_STATUS:-in-use}"
+			elif [ "$n" -gt 0 ]; then
+				echo $((n - 1)) >"$BATS_TEST_TMPDIR/detaching"
+				echo detaching
+			else
+				echo "${COMPUTE_VOLUME_STATUS:-available}"
+			fi
+			;;
+		"volume show sandbox-verify-compute-volume -f value -c status")
+			echo "No volume with a name or ID of 'sandbox-verify-compute-volume' exists." >&2
+			return 1
+			;;
+		"server add volume sandbox-verify-compute-server id-sandbox-verify-compute-volume") : >"$BATS_TEST_TMPDIR/attached" ;;
+		"server show sandbox-verify-compute-server -f json -c OS-EXT-SRV-ATTR:instance_name -c OS-EXT-SRV-ATTR:host")
+			jq -n --arg host "${COMPUTE_SERVER_HOST:-sandbox-compute-worker}" \
+				'{"OS-EXT-SRV-ATTR:instance_name": "instance-00000001", "OS-EXT-SRV-ATTR:host": $host}'
+			;;
+		"server reboot --hard sandbox-verify-compute-server")
+			case ${REBOOT_READ:-new} in
+			new) printf 'sandbox-verify-volume %s read sandbox-verify-marker\r\n' "$BOOT_TWO" >>"$BATS_TEST_TMPDIR/console.log" ;;
+			old) printf 'sandbox-verify-volume %s read sandbox-verify-marker\r\n' "$BOOT_ONE" >>"$BATS_TEST_TMPDIR/console.log" ;;
+			other) printf 'sandbox-verify-volume %s read sandbox-verify-other\r\n' "$BOOT_TWO" >>"$BATS_TEST_TMPDIR/console.log" ;;
+			prefix) printf 'sandbox-verify-volume %s read sandbox-verify-mark\r\n' "$BOOT_TWO" >>"$BATS_TEST_TMPDIR/console.log" ;;
+			esac
+			;;
+		"server show sandbox-verify-compute-server -f value -c status") echo "${REBOOT_STATUS:-ACTIVE}" ;;
+		"server delete --wait sandbox-verify-compute-server")
+			if [ -e "$BATS_TEST_TMPDIR/attached" ]; then
+				rm -- "$BATS_TEST_TMPDIR/attached"
+				echo "${DETACHING:-0}" >"$BATS_TEST_TMPDIR/detaching"
+			fi
+			;;
+		"server create "*" --user-data "*)
+			for arg; do
+				if [ "$prev" = --user-data ]; then
+					cp -- "$arg" "$BATS_TEST_TMPDIR/user-data.copy"
+				fi
+				prev=$arg
+			done
+			printf 'id-%s\n' "${!#}"
+			;;
 		"console url show --novnc sandbox-verify-compute-server -f value -c url")
 			echo "https://nova-console.172-30-255-10.nip.io/vnc_lite.html?path=%3Ftoken%3D$CONSOLE_TOKEN"
 			;;
@@ -829,11 +919,12 @@ IMAGE_DIGEST=5d9c2a6b0e8f4c3a7b1d9e2f6a4c8b0d3e7f1a5c9b2d6e0f4a8c3b7d1e5f9a2c
 # Secret openstack/ceph-client-cinder-backup holds NEW_KEY, OLD_KEY with
 # SECRET_KEEPS set and STRAY_KEY with SECRET_STRAY set, and the generation
 # of the Deployment controlplane-cinder-backup rises from 3 to 4, unless
-# NO_ROLL is set. The image is RBD_SIZE bytes, by default 1 GiB, the pool
-# backups lists RBD_BACKUPS, by default the base image of the backups of
-# sandbox-verify-rbd-volume, and the first 4 MiB of each image have the
-# sha256 IMAGE_DIGEST, those of sandbox-verify-rbd-restored RESTORED_DIGEST
-# when it is set.
+# NO_ROLL is set; a rotation of the cinder key of fake_volume raises it
+# too, unless BACKUP_NO_ROLL is set. The image is RBD_SIZE bytes, by
+# default 1 GiB, the pool backups lists RBD_BACKUPS, by default the base
+# image of the backups of sandbox-verify-rbd-volume, and the first 4 MiB of
+# each image have the sha256 IMAGE_DIGEST, those of
+# sandbox-verify-rbd-restored RESTORED_DIGEST when it is set.
 fake_storage() {
 	local call=$1 dir=$BATS_TEST_TMPDIR/storage key generation=3
 	shift
@@ -889,6 +980,10 @@ fake_storage() {
 		if [ -e "$dir/rotated" ] && [ -z "${NO_ROLL:-}" ]; then
 			generation=4
 		fi
+		# The backup service mounts the cinder key too.
+		if [ -e "$BATS_TEST_TMPDIR/volume/rotated" ] && [ -z "${BACKUP_NO_ROLL:-}" ]; then
+			generation=4
+		fi
 		jq -n --argjson generation "$generation" '{apiVersion: "apps/v1", kind: "Deployment",
 			metadata: {name: "controlplane-cinder-backup", namespace: "openstack", generation: $generation}}'
 		;;
@@ -931,6 +1026,14 @@ volume_services() {
 			Status: "enabled", State: $state, "Updated At": "2026-11-27T10:00:00.000000"}] end' >"$BATS_TEST_TMPDIR/volume-services.json"
 }
 
+# The libvirt secret of client.cinder, the secretUUID of upstream's entry
+# ceph1.
+SECRET_UUID=090e4a3c-6c20-4e74-82dc-1a70382babe8
+# The backends of the cinder block with the entry ceph1 of the module
+# cinder-rbd.
+CEPH1='[{name: "ceph1", type: "RBD", rbd: {pool: "volumes", user: "cinder", monitors: ["sandbox-storage-control-plane:3300"],
+	networks: ["172.30.0.0/16"], keySecretRef: {name: "ceph-client-cinder"}, secretUUID: "090e4a3c-6c20-4e74-82dc-1a70382babe8"}}]'
+
 # rbd_cloud [cephbk]: healthy_cloud with storage_parts and the backend ceph1
 # of type RBD in the cinder block of the ControlPlane, and with cephbk the
 # backup target cephbk.
@@ -939,8 +1042,7 @@ rbd_cloud() {
 	rm -f -- "$BATS_TEST_TMPDIR"/{kubectl,openstack,sleep}.log
 	healthy_cloud
 	storage_parts
-	rbd_backends '[{name: "ceph1", type: "RBD", rbd: {pool: "volumes", user: "cinder", monitors: ["sandbox-storage-control-plane:3300"],
-		networks: ["172.30.0.0/16"], keySecretRef: {name: "ceph-client-cinder"}}}]'
+	rbd_backends "$CEPH1"
 	if [ "${1:-}" = cephbk ]; then
 		hub_edit '.spec.services.cinder.backupBackend = {name: "cephbk", type: "RBD", rbd: {pool: "backups", user: "cinder-backup",
 			monitors: ["sandbox-storage-control-plane:3300"], networks: ["172.30.0.0/16"], keySecretRef: {name: "ceph-client-cinder-backup"}}}'
@@ -962,6 +1064,159 @@ rbd_lines() {
 # sandbox-storage.
 storage_calls() {
 	grep -F -- "--kubeconfig $BATS_TEST_TMPDIR/.sandbox/kubeconfig/storage.yaml " "$BATS_TEST_TMPDIR/kubectl.log" || :
+}
+
+# The keys of client.cinder in the fake storage cluster before and after the
+# rotation, and the key a Secret holds that Ceph does not, raw and as Rook
+# writes them.
+CINDER_OLD_KEY='AQDvB2lnOldKeyOfCinder/sandbox+verify=='
+CINDER_NEW_KEY='AQDvB2lnNewKeyOfCinder/sandbox+verify=='
+CINDER_STRAY_KEY='AQDvB2lnStrayCinderKey/sandbox+verify=='
+# The boot ids of the guest before and after the hard reboot.
+BOOT_ONE=5f0c9a2e-1b7d-4c3e-9a8f-2d6b4e1c7a90
+BOOT_TWO=8a3d6e1f-4c2b-4e7a-b5d9-0f1e2c3b4a5d
+
+# fake_volume <call> <argument of kubectl>...: answers the call of the volume
+# checks that access_host named, from volume/ in the test's directory.
+# libvirt runs the pod libvirt-x7k2p on sandbox-compute-worker, which the
+# list of the node lacks with NO_NODE_POD set and the list of all pods with
+# NO_LIBVIRT_POD set. The domain instance-00000001 has the rbd disk of
+# sandbox-verify-compute-volume on a monitor on port 3300 with the libvirt
+# secret SECRET_UUID, without one of them with DOMAIN_XML no-disk,
+# no-monitor or no-secret. keyGeneration of the CephClient cinder starts at
+# 1, and at none with NO_CINDER_KEY_GENERATION set. A merge patch of it
+# appends the patch to volume/patch.log and rotates the key: Ceph then holds
+# CINDER_NEW_KEY; openstack/ceph-client-cinder holds it on the hub, the old
+# key with HUB_KEEPS set and CINDER_STRAY_KEY with HUB_STRAY set, and on
+# sandbox-compute, the old key with COMPUTE_KEEPS set; ceph-secret logs its
+# digest unless LOG_KEEPS is set; the generation of
+# controlplane-cinder-volume-ceph1 rises from 3 to 4 unless VOLUME_NO_ROLL
+# is set. controlplane-cinder-backup, as fake_storage answers it, exists
+# for the read with --ignore-not-found only with BACKUP_DEPLOYMENT set. The
+# image starts with IMAGE_BYTES, by default sandbox-verify-marker.
+fake_volume() {
+	local call=$1 dir=$BATS_TEST_TMPDIR/volume key generation sha
+	shift
+	mkdir -p -- "$dir"
+	case $call in
+	libvirt-node-pods | libvirt-pods)
+		if { [ "$call" = libvirt-node-pods ] && [ -n "${NO_NODE_POD:-}" ]; } ||
+			{ [ "$call" = libvirt-pods ] && [ -n "${NO_LIBVIRT_POD:-}" ]; }; then
+			echo '{"apiVersion": "v1", "kind": "List", "items": []}'
+		else
+			jq -n '{apiVersion: "v1", kind: "List", items: [{apiVersion: "v1", kind: "Pod",
+				metadata: {name: "libvirt-x7k2p", namespace: "openstack"}, spec: {nodeName: "sandbox-compute-worker"}}]}'
+		fi
+		;;
+	dumpxml)
+		printf '%s\n' "<domain type='kvm' id='1'>" '  <name>instance-00000001</name>' '  <devices>' \
+			"    <disk type='network' device='disk'>" "      <driver name='qemu' type='raw' cache='writeback' discard='unmap'/>" \
+			"      <auth username='cinder'>"
+		case ${DOMAIN_XML:-} in
+		no-secret) echo "        <secret type='ceph' uuid='00000000-0000-0000-0000-000000000000'/>" ;;
+		*) echo "        <secret type='ceph' uuid='$SECRET_UUID'/>" ;;
+		esac
+		echo '      </auth>'
+		case ${DOMAIN_XML:-} in
+		no-disk) echo "      <source protocol='rbd' name='volumes/volume-id-other' index='2'>" ;;
+		*) echo "      <source protocol='rbd' name='volumes/volume-id-sandbox-verify-compute-volume' index='2'>" ;;
+		esac
+		case ${DOMAIN_XML:-} in
+		no-monitor) echo "        <host name='172.30.0.4' port='6789'/>" ;;
+		*) echo "        <host name='172.30.0.4' port='3300'/>" ;;
+		esac
+		printf '%s\n' '      </source>' "      <target dev='vdb' bus='virtio'/>" '    </disk>' '  </devices>' '</domain>'
+		;;
+	ceph-secret-log)
+		sha=$(printf '%s' "$CINDER_OLD_KEY" | sha256sum | cut -c 1-12)
+		printf 'ceph-secret: libvirt secret %s for client.cinder follows the Secret openstack/ceph-client-cinder\n' "$SECRET_UUID"
+		printf 'ceph-secret: defined libvirt secret %s for client.cinder\n' "$SECRET_UUID"
+		printf 'ceph-secret: set the value of libvirt secret %s from openstack/ceph-client-cinder (sha256 %s)\n' "$SECRET_UUID" "$sha"
+		if [ -e "$dir/rotated" ] && [ -z "${LOG_KEEPS:-}" ]; then
+			sha=$(printf '%s' "$CINDER_NEW_KEY" | sha256sum | cut -c 1-12)
+			printf 'ceph-secret: set the value of libvirt secret %s from openstack/ceph-client-cinder (sha256 %s)\n' "$SECRET_UUID" "$sha"
+		fi
+		;;
+	secret-cinder)
+		key=$CINDER_OLD_KEY
+		if [ -e "$dir/rotated" ]; then
+			if [[ $2 == */management.yaml ]]; then
+				if [ -n "${HUB_STRAY:-}" ]; then
+					key=$CINDER_STRAY_KEY
+				elif [ -z "${HUB_KEEPS:-}" ]; then
+					key=$CINDER_NEW_KEY
+				fi
+			elif [ -z "${COMPUTE_KEEPS:-}" ]; then
+				key=$CINDER_NEW_KEY
+			fi
+		fi
+		jq -n --arg key "$(printf '%s' "$key" | base64 -w 0)" '{apiVersion: "v1", kind: "Secret",
+			metadata: {name: "ceph-client-cinder", namespace: "openstack"}, data: {userKey: $key}}'
+		;;
+	cephclient-cinder)
+		if [ -n "${NO_CINDER_KEY_GENERATION:-}" ]; then
+			echo '{"apiVersion": "ceph.rook.io/v1", "kind": "CephClient", "metadata": {"name": "cinder", "namespace": "rook-ceph"}, "spec": {"security": {"cephx": {"keyType": "aes"}}}}'
+		else
+			jq -n --argjson generation "$(cat -- "$dir/generation" 2>/dev/null || echo 1)" '{apiVersion: "ceph.rook.io/v1", kind: "CephClient",
+				metadata: {name: "cinder", namespace: "rook-ceph"},
+				spec: {security: {cephx: {keyRotationPolicy: "KeyGeneration", keyGeneration: $generation, keyType: "aes"}}}}'
+		fi
+		;;
+	patch-cephclient-cinder)
+		printf '%s\n' "${!#}" >>"$dir/patch.log"
+		jq -r '.spec.security.cephx.keyGeneration' <<<"${!#}" >"$dir/generation"
+		: >"$dir/rotated"
+		echo 'cephclient.ceph.rook.io/cinder patched'
+		;;
+	marker-read) printf '%s' "${IMAGE_BYTES-sandbox-verify-marker}" ;;
+	cinder-key-digest)
+		key=$CINDER_OLD_KEY
+		if [ -e "$dir/rotated" ]; then
+			key=$CINDER_NEW_KEY
+		fi
+		printf '%s' "$key" | sha256sum
+		;;
+	deployment-volume)
+		generation=3
+		if [ -e "$dir/rotated" ] && [ -z "${VOLUME_NO_ROLL:-}" ]; then
+			generation=4
+		fi
+		jq -n --argjson generation "$generation" '{apiVersion: "apps/v1", kind: "Deployment",
+			metadata: {name: "controlplane-cinder-volume-ceph1", namespace: "openstack", generation: $generation}}'
+		;;
+	deployment-backup)
+		if [ -n "${BACKUP_DEPLOYMENT:-}" ]; then
+			fake_storage deployment "$@"
+		fi
+		;;
+	rollout-volume) echo 'deployment "controlplane-cinder-volume-ceph1" successfully rolled out' ;;
+	esac
+}
+
+# volume_parts: adds to a test with compute_parts, storage_parts and the
+# backend ceph1 the line in the console log in which the guest of the boot
+# BOOT_ONE wrote the marker, after the login prompt of cirros, and clears
+# the state of the fakes of the volume checks.
+volume_parts() {
+	rm -rf -- "$BATS_TEST_TMPDIR/volume"
+	rm -f -- "$BATS_TEST_TMPDIR"/{attached,detaching,console-reads,user-data.copy}
+	printf 'sandbox-verify-compute-server login: sandbox-verify-volume %s wrote sandbox-verify-marker\r\n' "$BOOT_ONE" \
+		>>"$BATS_TEST_TMPDIR/console.log"
+	export SECRET_UUID CINDER_OLD_KEY CINDER_NEW_KEY CINDER_STRAY_KEY BOOT_ONE BOOT_TWO
+}
+
+# volume_cloud: rbd_cloud with compute_parts and volume_parts: the backend
+# ceph1 beside the compute pool, so the four volume checks run.
+volume_cloud() {
+	rbd_cloud
+	compute_parts
+	storage_parts
+	volume_parts
+}
+
+# volume_lines: prints the lines of $output of the four volume checks.
+volume_lines() {
+	grep -E '^(ok|FAIL) volume-' <<<"$output" || :
 }
 
 # hub_file_edit <file> <jq filter>: changes the file of hub/ with the filter.
@@ -2100,22 +2355,33 @@ Connection refused'
 	done
 }
 
-@test "verify.sh passes rbd-backend and rbd-volume with ceph1 after cinder-volume and before the compute checks" {
-	rbd_cloud
-	compute_parts
-	storage_parts
+@test "verify.sh passes rbd-backend and rbd-volume with ceph1 after cinder-volume and before the compute checks, and the four volume checks after compute-console" {
+	local calls
+	volume_cloud
 	run "$BATS_TEST_TMPDIR/scripts/verify.sh"
 	echo "$output"
 	[ "$status" -eq 0 ]
-	[ "$(check_ids)" = keystone-token,keystone-catalog,glance-catalog,glance-image,placement-catalog,placement-classes,barbican-catalog,barbican-secret,neutron-catalog,neutron-network,cinder-catalog,cinder-volume,nova-catalog,nova-services,nova-server,horizon-login,rbd-backend,rbd-volume,compute-pool,compute-chassis,compute-metadata-agent,compute-hypervisor,compute-network,compute-server,compute-metadata,compute-console ]
+	[ "$(check_ids)" = keystone-token,keystone-catalog,glance-catalog,glance-image,placement-catalog,placement-classes,barbican-catalog,barbican-secret,neutron-catalog,neutron-network,cinder-catalog,cinder-volume,nova-catalog,nova-services,nova-server,horizon-login,rbd-backend,rbd-volume,compute-pool,compute-chassis,compute-metadata-agent,compute-hypervisor,compute-network,compute-server,compute-metadata,compute-console,volume-attach,volume-marker,volume-rotation,volume-reboot ]
 	[ "$(rbd_lines)" = "ok rbd-backend: the backend ceph1 reports the pool controlplane-cinder@ceph1#ceph1, and cinder-volume on controlplane-cinder@ceph1 is up
 ok rbd-volume: the 1 GiB volume sandbox-verify-rbd-volume is available on controlplane-cinder@ceph1#ceph1, and its image volumes/volume-id-sandbox-verify-rbd-volume on sandbox-storage has 1073741824 bytes" ]
-	[ "${lines[-1]}" = "verify: 26 of 26 checks passed" ]
-	# rbd reads the image in the toolbox of sandbox-storage, and nothing
-	# backs up or rotates.
-	[ "$(storage_calls | sed 's|^--kubeconfig [^ ]* ||')" = "-n rook-ceph exec deploy/rook-ceph-tools -- rbd info --format json volumes/volume-id-sandbox-verify-rbd-volume" ]
+	[ "${lines[-1]}" = "verify: 30 of 30 checks passed" ]
+	# rbd-volume reads its image in the toolbox of sandbox-storage, and
+	# nothing backs up or rotates cinder-backup; volume-marker reads the image
+	# of its volume, and volume-rotation rotates cinder.
+	calls=$(cat <<'EOF'
+-n rook-ceph exec deploy/rook-ceph-tools -- rbd info --format json volumes/volume-id-sandbox-verify-rbd-volume
+-n rook-ceph exec deploy/rook-ceph-tools -- sh -c rbd export --no-progress "$1" - 2>/dev/null | head -c 21 | tr -cd a-z- marker-read volumes/volume-id-sandbox-verify-compute-volume
+-n rook-ceph get cephclient cinder -o json
+-n rook-ceph patch cephclient cinder --type merge -p {"spec":{"security":{"cephx":{"keyGeneration":2}}}}
+-n rook-ceph exec deploy/rook-ceph-tools -- sh -c key=$(ceph auth get-key client.cinder) && printf %s "$key" | sha256sum cinder-key-digest
+EOF
+)
+	[ "$(storage_calls | sed 's|^--kubeconfig [^ ]* ||')" = "$calls" ]
 	[ -n "$(logged 'cinder create --name sandbox-verify-rbd-volume 1')" ]
 	[ -z "$(logged 'volume backup create *')" ]
+	# No check polls on a healthy cloud; the one pause of 5 s holds the
+	# WebSocket open.
+	[ "$(<"$BATS_TEST_TMPDIR/sleep.log")" = 5 ]
 }
 
 @test "verify.sh passes the five RBD checks in the order of the table with cephbk, and raises keyGeneration from 1 to 2 with a merge patch" {
@@ -2334,6 +2600,347 @@ CASES
 	[ "$status" -eq 0 ]
 	[ "${lines[-1]}" = "verify: 21 of 21 checks passed" ]
 	[ -n "$(logged 'volume backup delete *')" ]
+}
+
+@test "verify.sh runs no volume check, passes no user-data and deletes no volume of its own for a ControlPlane without ceph1 of type RBD" {
+	local case
+	for case in none nfs1 ceph1-nfs; do
+		rm -f -- "$BATS_TEST_TMPDIR"/{kubectl,openstack}.log
+		compute_cloud
+		case $case in
+		nfs1) rbd_backends '[{name: "nfs1", type: "NFS", nfs: {server: "nfs-server.openstack.svc.cluster.local", path: "/volumes"}}]' ;;
+		ceph1-nfs) rbd_backends '[{name: "ceph1", type: "NFS", nfs: {server: "nfs-server.openstack.svc.cluster.local", path: "/volumes"}}]' ;;
+		esac
+		run "$BATS_TEST_TMPDIR/scripts/verify.sh"
+		echo "$case: $output"
+		[ "$status" -eq 0 ]
+		[ "$(compute_lines | wc -l)" -eq 8 ]
+		[ -z "$(volume_lines)" ]
+		[ "${lines[-1]}" = "verify: 24 of 24 checks passed" ]
+		[ -n "$(logged 'server create *')" ]
+		[ -z "$(logged '* --user-data *')" ]
+		[ -z "$(logged '*sandbox-verify-compute-volume*')" ]
+		[ -z "$(logged 'server add volume *')" ]
+	done
+}
+
+@test "verify.sh passes the four volume checks after compute-console and before the order checks with ceph1, boots the server with the user-data, and raises keyGeneration of cinder from 1 to 2 with a merge patch" {
+	orders_cloud
+	compute_parts
+	storage_parts
+	rbd_backends "$CEPH1"
+	volume_parts
+	run "$BATS_TEST_TMPDIR/scripts/verify.sh"
+	echo "$output"
+	[ "$status" -eq 0 ]
+	[ "$(check_ids)" = keystone-token,keystone-catalog,glance-catalog,glance-image,placement-catalog,placement-classes,barbican-catalog,barbican-secret,neutron-catalog,neutron-network,cinder-catalog,cinder-volume,nova-catalog,nova-services,nova-server,horizon-login,rbd-backend,rbd-volume,compute-pool,compute-chassis,compute-metadata-agent,compute-hypervisor,compute-network,compute-server,compute-metadata,compute-console,volume-attach,volume-marker,volume-rotation,volume-reboot,orders-ready,orders-secrets,orders-converge,orders-rotation,orders-teardown ]
+	[ "$(volume_lines)" = "ok volume-attach: the volume sandbox-verify-compute-volume is in-use on sandbox-verify-compute-server, whose domain instance-00000001 on sandbox-compute-worker opens volumes/volume-id-sandbox-verify-compute-volume through a monitor on port 3300 with the libvirt secret 090e4a3c-6c20-4e74-82dc-1a70382babe8
+ok volume-marker: the guest of boot $BOOT_ONE wrote sandbox-verify-marker to vdb and read it back, and the image volumes/volume-id-sandbox-verify-compute-volume on sandbox-storage starts with it
+ok volume-rotation: keyGeneration of rook-ceph/cinder rose from 1 to 2, openstack/ceph-client-cinder holds Ceph's new key on sandbox-management and sandbox-compute, controlplane-cinder-volume-ceph1 rolled, and ceph-secret set it on libvirt-x7k2p
+ok volume-reboot: after the hard reboot the guest of boot $BOOT_TWO read sandbox-verify-marker from vdb" ]
+	[ "${lines[-1]}" = "verify: 35 of 35 checks passed" ]
+	# The server boots in the zone and on the host of the node with the
+	# user-data, which installs the boot script and writes the marker.
+	[ -n "$(logged 'server create --image cirros-kvm --flavor 1 --network id-sandbox-verify-compute-net --availability-zone sandbox:sandbox-compute-worker --user-data * -f value -c id sandbox-verify-compute-server')" ]
+	[ "$(head -n 1 "$BATS_TEST_TMPDIR/user-data.copy")" = '#!/bin/sh' ]
+	grep -qF 'cat >/etc/rc3.d/S96-sandbox-verify-volume' "$BATS_TEST_TMPDIR/user-data.copy"
+	grep -qF 'printf sandbox-verify-marker | dd of=/dev/vdb' "$BATS_TEST_TMPDIR/user-data.copy"
+	# cinder creates the volume, the server attaches it by its id, and virsh
+	# reads the domain in the libvirt pod of the node on sandbox-compute.
+	[ -n "$(logged 'cinder create --name sandbox-verify-compute-volume 1')" ]
+	[ -n "$(logged 'server add volume sandbox-verify-compute-server id-sandbox-verify-compute-volume')" ]
+	grep -qxF -- "--kubeconfig $BATS_TEST_TMPDIR/.sandbox/kubeconfig/compute.yaml -n openstack get pods -l app.kubernetes.io/name=libvirt --field-selector spec.nodeName=sandbox-compute-worker -o json" \
+		"$BATS_TEST_TMPDIR/kubectl.log"
+	grep -qxF -- "--kubeconfig $BATS_TEST_TMPDIR/.sandbox/kubeconfig/compute.yaml -n openstack exec libvirt-x7k2p -c libvirtd -- virsh -c qemu:///system dumpxml instance-00000001" \
+		"$BATS_TEST_TMPDIR/kubectl.log"
+	[ "$(<"$BATS_TEST_TMPDIR/volume/patch.log")" = '{"spec":{"security":{"cephx":{"keyGeneration":2}}}}' ]
+	grep -qxF -- "--kubeconfig $BATS_TEST_TMPDIR/.sandbox/kubeconfig/storage.yaml -n rook-ceph patch cephclient cinder --type merge -p {\"spec\":{\"security\":{\"cephx\":{\"keyGeneration\":2}}}}" \
+		"$BATS_TEST_TMPDIR/kubectl.log"
+	# The rollout is waited for on the hub after the patch, and the server is
+	# rebooted after the attach.
+	[ "$(grep -nF 'patch cephclient cinder ' "$BATS_TEST_TMPDIR/kubectl.log" | cut -d : -f 1)" -lt \
+		"$(grep -nF 'rollout status deployment/controlplane-cinder-volume-ceph1' "$BATS_TEST_TMPDIR/kubectl.log" | cut -d : -f 1)" ]
+	runs_before 'server add volume *' 'server reboot --hard sandbox-verify-compute-server'
+}
+
+@test "verify.sh reports the four volume checks as skipped, naming the earlier check, when compute-network, compute-pool or compute-server failed, or the pools cannot be read" {
+	local case id
+	while IFS='|' read -r case id; do
+		volume_cloud
+		case $case in
+		network) export COMPUTE_MTU=1500 ;;
+		pool) hub_file_edit novacomputes.json '.items[0].status.nodes = []' ;;
+		server) export COMPUTE_SERVER_STATUS=ERROR ;;
+		unreadable) export KUBECTL_FAILS=novacomputes.json ;;
+		esac
+		run "$BATS_TEST_TMPDIR/scripts/verify.sh"
+		echo "$case: $output"
+		[ "$status" -eq 1 ]
+		[ "$(volume_lines)" = "FAIL volume-attach: skipped, $id failed
+FAIL volume-marker: skipped, $id failed
+FAIL volume-rotation: skipped, $id failed
+FAIL volume-reboot: skipped, $id failed" ]
+		[ "$(compute_lines | wc -l)" -eq 8 ]
+		[[ ${lines[-1]} == "verify: "*" of 30 checks passed" ]]
+		[ -z "$(logged 'server add volume *')" ]
+		[ ! -e "$BATS_TEST_TMPDIR/volume/patch.log" ]
+		unset COMPUTE_MTU COMPUTE_SERVER_STATUS KUBECTL_FAILS
+	done <<'CASES'
+network|compute-network
+pool|compute-pool
+server|compute-server
+unreadable|compute-pool
+CASES
+}
+
+@test "verify.sh fails volume-attach at each of its steps with the line of that step, skips volume-marker and volume-reboot, naming volume-attach, and runs volume-rotation" {
+	local case passed line rotation
+	while IFS='|' read -r case passed line; do
+		volume_cloud
+		rotation='ok volume-rotation'
+		case $case in
+		create) export STUB_FAILS='cinder create --name sandbox-verify-compute-volume 1' STUB_ERROR='Quota exceeded for resources: volumes' ;;
+		creating) export COMPUTE_VOLUME_STATUS=creating ;;
+		add) export STUB_FAILS='server add volume *' STUB_ERROR=$'Invalid volume: volume id-sandbox-verify-compute-volume status must be available (HTTP 400)\nsecond line' ;;
+		in-use) export ATTACHED_STATUS=attaching ;;
+		compute)
+			export COMPUTE_CLUSTER_KIND=
+			rotation='FAIL volume-rotation'
+			;;
+		pod) export NO_NODE_POD=1 ;;
+		dumpxml) export KUBECTL_FAILS=dumpxml ;;
+		no-disk | no-monitor | no-secret) export DOMAIN_XML=$case ;;
+		uuid) hub_edit 'del(.spec.services.cinder.backends[0].rbd.secretUUID)' ;;
+		esac
+		verify_fails "FAIL volume-attach: $line" "$passed" 30
+		[ "$(volume_lines | sed -n '2p;4p')" = "FAIL volume-marker: skipped, volume-attach failed
+FAIL volume-reboot: skipped, volume-attach failed" ]
+		[ "$(volume_lines | sed -n 3p | cut -d : -f 1)" = "$rotation" ]
+		[ -z "$(logged 'server reboot *')" ]
+		unset STUB_FAILS STUB_ERROR COMPUTE_VOLUME_STATUS ATTACHED_STATUS COMPUTE_CLUSTER_KIND NO_NODE_POD KUBECTL_FAILS DOMAIN_XML
+	done <<'CASES'
+create|27|Quota exceeded for resources: volumes
+creating|27|the volume sandbox-verify-compute-volume is 'creating' after 120 s, expected available
+add|27|Invalid volume: volume id-sandbox-verify-compute-volume status must be available (HTTP 400)
+in-use|27|the volume sandbox-verify-compute-volume is 'attaching' after 120 s, expected in-use
+compute|25|sandbox-compute does not exist
+pod|27|no libvirt pod runs on sandbox-compute-worker
+dumpxml|27|virsh dumpxml instance-00000001: The connection to the server 127.0.0.1:40001 was refused - did you specify the right host or port?
+no-disk|27|the domain instance-00000001 has no rbd disk on volumes/volume-id-sandbox-verify-compute-volume
+no-monitor|27|the domain instance-00000001 names no monitor on port 3300
+no-secret|27|the domain instance-00000001 names no libvirt secret 090e4a3c-6c20-4e74-82dc-1a70382babe8
+uuid|27|the backend ceph1 of the ControlPlane names no secretUUID
+CASES
+	# A volume that stays creating is polled for 120 s, and the cleanup waits
+	# another 120 s for it to be available before it deletes it.
+	volume_cloud
+	export COMPUTE_VOLUME_STATUS=creating
+	verify_fails "FAIL volume-attach: the volume sandbox-verify-compute-volume is 'creating' after 120 s, expected available" 27 30
+	[ "$(grep -cxF 2 "$BATS_TEST_TMPDIR/sleep.log")" -eq 120 ]
+	unset COMPUTE_VOLUME_STATUS
+	# A volume that stays attaching is polled for 120 s.
+	volume_cloud
+	export ATTACHED_STATUS=attaching
+	verify_fails "FAIL volume-attach: the volume sandbox-verify-compute-volume is 'attaching' after 120 s, expected in-use" 27 30
+	[ "$(grep -cxF 2 "$BATS_TEST_TMPDIR/sleep.log")" -eq 60 ]
+}
+
+@test "verify.sh fails volume-marker without a marker line after 300 s, for other bytes read back, a failed rbd export and an image without the marker, and skips volume-reboot, naming volume-marker" {
+	local case line
+	while IFS='|' read -r case line; do
+		volume_cloud
+		case $case in
+		none) sed -i '/ wrote /d' "$BATS_TEST_TMPDIR/console.log" ;;
+		bytes) sed -i 's/ wrote sandbox-verify-marker/ wrote sandbox-verify-other/' "$BATS_TEST_TMPDIR/console.log" ;;
+		export) export KUBECTL_FAILS=marker-read ;;
+		empty) export IMAGE_BYTES= ;;
+		esac
+		verify_fails "FAIL volume-marker: $line" 28 30
+		[ "$(volume_lines | tail -n 1)" = "FAIL volume-reboot: skipped, volume-marker failed" ]
+		[ "$(volume_lines | sed -n 3p | cut -d : -f 1)" = "ok volume-rotation" ]
+		[ -z "$(logged 'server reboot *')" ]
+		unset KUBECTL_FAILS IMAGE_BYTES
+	done <<'CASES'
+none|the console log of sandbox-verify-compute-server shows no marker line after 300 s; the guest reads its user-data from the metadata service
+bytes|the guest read back 'sandbox-verify-other' from vdb, expected sandbox-verify-marker
+export|rbd export volumes/volume-id-sandbox-verify-compute-volume: The connection to the server 127.0.0.1:40001 was refused - did you specify the right host or port?
+empty|the image volumes/volume-id-sandbox-verify-compute-volume starts with '', expected sandbox-verify-marker
+CASES
+	# The console log is read every 2 s; other bytes fail at once, and
+	# bytes that start the marker are read again until the 300 s are over.
+	volume_cloud
+	sed -i '/ wrote /d' "$BATS_TEST_TMPDIR/console.log"
+	verify_fails "FAIL volume-marker: the console log of sandbox-verify-compute-server shows no marker line after 300 s; the guest reads its user-data from the metadata service" 28 30
+	[ "$(grep -cxF 2 "$BATS_TEST_TMPDIR/sleep.log")" -eq 150 ]
+	volume_cloud
+	sed -i 's/ wrote sandbox-verify-marker/ wrote sandbox-verify-other/' "$BATS_TEST_TMPDIR/console.log"
+	verify_fails "FAIL volume-marker: the guest read back 'sandbox-verify-other' from vdb, expected sandbox-verify-marker" 28 30
+	[ "$(grep -cxF 2 "$BATS_TEST_TMPDIR/sleep.log" || :)" -eq 0 ]
+	volume_cloud
+	sed -i 's/ wrote sandbox-verify-marker/ wrote sandbox-verify-mark/' "$BATS_TEST_TMPDIR/console.log"
+	verify_fails "FAIL volume-marker: the guest read back 'sandbox-verify-mark' from vdb, expected sandbox-verify-marker" 28 30
+	[ "$(grep -cxF 2 "$BATS_TEST_TMPDIR/sleep.log")" -eq 150 ]
+}
+
+@test "verify.sh fails volume-rotation at each of its steps with the line of that step, and skips volume-reboot, naming volume-rotation" {
+	local case sleeps line short
+	short=$(printf '%s' "$CINDER_NEW_KEY" | sha256sum | cut -c 1-12)
+	while IFS='|' read -r case sleeps line; do
+		volume_cloud
+		case $case in
+		generation) export NO_CINDER_KEY_GENERATION=1 ;;
+		patch) export KUBECTL_FAILS=patch-cephclient-cinder ;;
+		hub-keeps) export HUB_KEEPS=1 ;;
+		hub-stray) export HUB_STRAY=1 ;;
+		compute-keeps) export COMPUTE_KEEPS=1 ;;
+		roll) export VOLUME_NO_ROLL=1 ;;
+		rollout) export KUBECTL_FAILS=rollout-volume ;;
+		pods) export NO_LIBVIRT_POD=1 ;;
+		log) export LOG_KEEPS=1 ;;
+		esac
+		verify_fails "FAIL volume-rotation: $line" 28 30
+		[ "$(volume_lines | tail -n 1)" = "FAIL volume-reboot: skipped, volume-rotation failed" ]
+		[ "$(grep -cxF 2 "$BATS_TEST_TMPDIR/sleep.log" || :)" -eq "$sleeps" ]
+		[ -z "$(logged 'server reboot *')" ]
+		if [ "$case" = generation ]; then
+			[ ! -e "$BATS_TEST_TMPDIR/volume/patch.log" ]
+		fi
+		unset NO_CINDER_KEY_GENERATION KUBECTL_FAILS HUB_KEEPS HUB_STRAY COMPUTE_KEEPS VOLUME_NO_ROLL NO_LIBVIRT_POD LOG_KEEPS
+	done <<CASES
+generation|0|the CephClient rook-ceph/cinder on sandbox-storage has no keyGeneration
+patch|0|The connection to the server 127.0.0.1:40001 was refused - did you specify the right host or port?
+hub-keeps|150|the Secret openstack/ceph-client-cinder on sandbox-management holds the old key after 300 s
+hub-stray|150|the Secret openstack/ceph-client-cinder on sandbox-management holds a key Ceph does not hold for client.cinder
+compute-keeps|150|the Secret openstack/ceph-client-cinder on sandbox-compute does not hold Ceph's new key after 300 s
+roll|300|the Deployment openstack/controlplane-cinder-volume-ceph1 did not roll within 600 s
+rollout|0|The connection to the server 127.0.0.1:40001 was refused - did you specify the right host or port?
+pods|0|no libvirt pod runs on sandbox-compute
+log|150|the container ceph-secret of libvirt-x7k2p logged no value with sha256 $short within 300 s
+CASES
+}
+
+@test "verify.sh reads controlplane-cinder-backup with --ignore-not-found and waits for its rollout only when the Deployment exists" {
+	local volume backup
+	volume_cloud
+	run "$BATS_TEST_TMPDIR/scripts/verify.sh"
+	[ "$status" -eq 0 ]
+	grep -qxF -- "--kubeconfig $BATS_TEST_TMPDIR/.sandbox/kubeconfig/management.yaml -n openstack get deployment controlplane-cinder-backup --ignore-not-found -o json" \
+		"$BATS_TEST_TMPDIR/kubectl.log"
+	grep -qF 'rollout status deployment/controlplane-cinder-volume-ceph1 --timeout=300s' "$BATS_TEST_TMPDIR/kubectl.log"
+	[ -z "$(grep -F 'rollout status deployment/controlplane-cinder-backup' "$BATS_TEST_TMPDIR/kubectl.log" || :)" ]
+
+	volume_cloud
+	export BACKUP_DEPLOYMENT=1
+	run "$BATS_TEST_TMPDIR/scripts/verify.sh"
+	echo "$output"
+	[ "$status" -eq 0 ]
+	grep -qxF "ok volume-rotation: keyGeneration of rook-ceph/cinder rose from 1 to 2, openstack/ceph-client-cinder holds Ceph's new key on sandbox-management and sandbox-compute, controlplane-cinder-volume-ceph1 and controlplane-cinder-backup rolled, and ceph-secret set it on libvirt-x7k2p" <<<"$output"
+	volume=$(grep -nF 'rollout status deployment/controlplane-cinder-volume-ceph1' "$BATS_TEST_TMPDIR/kubectl.log" | cut -d : -f 1)
+	backup=$(grep -nF 'rollout status deployment/controlplane-cinder-backup' "$BATS_TEST_TMPDIR/kubectl.log" | cut -d : -f 1)
+	[ -n "$volume" ] && [ -n "$backup" ]
+	[ "$volume" -lt "$backup" ]
+
+	volume_cloud
+	export BACKUP_DEPLOYMENT=1 BACKUP_NO_ROLL=1
+	verify_fails "FAIL volume-rotation: the Deployment openstack/controlplane-cinder-backup did not roll within 600 s" 28 30
+	[ "$(grep -cxF 2 "$BATS_TEST_TMPDIR/sleep.log")" -eq 300 ]
+}
+
+@test "verify.sh fails volume-reboot with the fault of a server in ERROR, after 900 s with only the read of the boot that wrote the marker, for other bytes read, and with the first line of a failed reboot" {
+	local case line
+	while IFS='|' read -r case line; do
+		volume_cloud
+		case $case in
+		error) export REBOOT_STATUS=ERROR FAULT=$'Failed to connect to the monitor sandbox-storage-control-plane:3300\nsecond line' ;;
+		old) export REBOOT_READ=old ;;
+		other) export REBOOT_READ=other ;;
+		reboot) export STUB_FAILS='server reboot *' STUB_ERROR=$'Cannot \'reboot\' instance while it is in task_state rebooting_hard (HTTP 409)\nsecond line' ;;
+		esac
+		verify_fails "FAIL volume-reboot: $line" 29 30
+		unset REBOOT_STATUS FAULT REBOOT_READ STUB_FAILS STUB_ERROR
+	done <<'CASES'
+error|the server sandbox-verify-compute-server is 'ERROR' after the hard reboot: Failed to connect to the monitor sandbox-storage-control-plane:3300
+old|the console log of sandbox-verify-compute-server shows no read of a new boot 900 s after the hard reboot
+other|the guest read 'sandbox-verify-other' from vdb after the hard reboot, expected sandbox-verify-marker
+reboot|Cannot 'reboot' instance while it is in task_state rebooting_hard (HTTP 409)
+CASES
+	# The status and the console log are read every 2 s, and bytes that start
+	# the marker again until the 900 s are over.
+	volume_cloud
+	export REBOOT_READ=old
+	verify_fails "FAIL volume-reboot: the console log of sandbox-verify-compute-server shows no read of a new boot 900 s after the hard reboot" 29 30
+	[ "$(grep -cxF 2 "$BATS_TEST_TMPDIR/sleep.log")" -eq 450 ]
+	volume_cloud
+	export REBOOT_READ=prefix
+	verify_fails "FAIL volume-reboot: the guest read 'sandbox-verify-mark' from vdb after the hard reboot, expected sandbox-verify-marker" 29 30
+	[ "$(grep -cxF 2 "$BATS_TEST_TMPDIR/sleep.log")" -eq 450 ]
+}
+
+@test "verify.sh finds the lines of the guest after the login prompt, and reads the console log again when a read ends in the middle of such a line" {
+	local read
+	# The marker line follows the login prompt of cirros in the console log
+	# of volume_parts. The first read after the attach is that of
+	# volume-marker, the second the first of volume-reboot.
+	for read in 1 2; do
+		volume_cloud
+		export PARTIAL_READ=$read
+		run "$BATS_TEST_TMPDIR/scripts/verify.sh"
+		echo "read $read: $output"
+		[ "$status" -eq 0 ]
+		[ "${lines[-1]}" = "verify: 30 of 30 checks passed" ]
+		[ "$(<"$BATS_TEST_TMPDIR/sleep.log")" = $'5\n2' ]
+		grep -qxF "ok volume-marker: the guest of boot $BOOT_ONE wrote sandbox-verify-marker to vdb and read it back, and the image volumes/volume-id-sandbox-verify-compute-volume on sandbox-storage starts with it" <<<"$output"
+		grep -qxF "ok volume-reboot: after the hard reboot the guest of boot $BOOT_TWO read sandbox-verify-marker from vdb" <<<"$output"
+		unset PARTIAL_READ
+	done
+}
+
+@test "verify.sh deletes the server before the volume and waits for the volume to be available before it deletes it, before compute-network and after the last check, also after a failed check" {
+	volume_cloud
+	export DETACHING=2
+	run "$BATS_TEST_TMPDIR/scripts/verify.sh"
+	echo "$output"
+	[ "$status" -eq 0 ]
+	# Before compute-network: the server, then the volume by its name, which
+	# no earlier run left.
+	runs_before 'server delete --wait sandbox-verify-compute-server' 'volume delete sandbox-verify-compute-volume'
+	runs_before 'volume delete sandbox-verify-compute-volume' 'network create * sandbox-verify-compute-net'
+	# After the last check: the server, then the volume by its id once two
+	# reads found it detaching and the third available.
+	runs_before 'server reboot --hard sandbox-verify-compute-server' 'server delete --wait sandbox-verify-compute-server'
+	[ "$(logged 'server delete --wait sandbox-verify-compute-server' | tail -n 1)" -lt \
+		"$(logged 'volume show id-sandbox-verify-compute-volume -f value -c status' | tail -n 3 | head -n 1)" ]
+	[ "$(logged 'volume show id-sandbox-verify-compute-volume -f value -c status' | tail -n 1)" -lt \
+		"$(logged 'volume delete id-sandbox-verify-compute-volume')" ]
+	[ "$(<"$BATS_TEST_TMPDIR/sleep.log")" = $'5\n2\n2' ]
+	runs_before 'volume delete id-sandbox-verify-compute-volume' 'subnet delete id-sandbox-verify-compute-subnet'
+	unset DETACHING
+
+	# A failed check deletes the volume by its id after the server too.
+	volume_cloud
+	export IMAGE_BYTES=
+	verify_fails "FAIL volume-marker: the image volumes/volume-id-sandbox-verify-compute-volume starts with '', expected sandbox-verify-marker" 28 30
+	[ "$(logged 'server delete --wait sandbox-verify-compute-server' | tail -n 1)" -lt \
+		"$(logged 'volume delete id-sandbox-verify-compute-volume')" ]
+	runs_before 'server add volume *' 'volume delete id-sandbox-verify-compute-volume'
+}
+
+@test "verify.sh passes no key of client.cinder to kubectl or openstack as an argument and prints none" {
+	local key
+	volume_cloud
+	run "$BATS_TEST_TMPDIR/scripts/verify.sh"
+	[ "$status" -eq 0 ]
+	for key in "$CINDER_OLD_KEY" "$CINDER_NEW_KEY" "$(printf '%s' "$CINDER_OLD_KEY" | base64 -w 0)" "$(printf '%s' "$CINDER_NEW_KEY" | base64 -w 0)"; do
+		[ -z "$(grep -lF -- "$key" "$BATS_TEST_TMPDIR/kubectl.log" "$BATS_TEST_TMPDIR/openstack.log" || :)" ]
+		[[ $output != *"$key"* ]]
+	done
+	# The rotation did read the Secrets of both clusters and Ceph's key in
+	# the toolbox.
+	grep -qxF -- "--kubeconfig $BATS_TEST_TMPDIR/.sandbox/kubeconfig/management.yaml -n openstack get secret ceph-client-cinder -o json" \
+		"$BATS_TEST_TMPDIR/kubectl.log"
+	grep -qxF -- "--kubeconfig $BATS_TEST_TMPDIR/.sandbox/kubeconfig/compute.yaml -n openstack get secret ceph-client-cinder -o json" \
+		"$BATS_TEST_TMPDIR/kubectl.log"
+	[ -n "$(storage_calls | grep -F ' cinder-key-digest')" ]
 }
 
 @test "verify.sh runs no order check for a ControlPlane without a namespace assigned on the management cluster" {

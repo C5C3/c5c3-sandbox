@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # The compute checks of make verify. Source scripts/lib/hub.sh first; the
 # functions use report, poll, os_error, os_quiet, curl_error, errfile, tmp
-# and controlplane of scripts/verify.sh, which sources this file.
+# and controlplane of scripts/verify.sh, which sources this file, and
+# volume_user_data and check_volume of scripts/lib/volume.sh, which it
+# sources after.
 #
 # They run when a NovaCompute in openstack on the management cluster names
 # the registration sandbox-compute in spec.targetClusterRef, after the checks
@@ -31,13 +33,21 @@
 #                           WebSocket with its token relays the RFB greeting
 #                           of the server's VNC
 #
+# When the ControlPlane also declares an entry of
+# spec.services.cinder.backends named ceph1 of type RBD, the server boots
+# with the user-data of volume_user_data, and the four volume checks of
+# scripts/lib/volume.sh follow compute-console.
+#
 # Without the CRD of NovaCompute or without such a pool they report nothing.
 # A check whose input an earlier check failed to create reports
-# "skipped, <earlier id> failed", so they always report eight lines.
+# "skipped, <earlier id> failed", so they always report eight lines, and
+# twelve with the volume checks.
 # compute-hypervisor reads sandbox-compute with the kubeconfig file of the
 # role; the other checks read the hub and the cloud. Before compute-network
 # the checks delete the server, the subnet and the network an earlier run
-# left, and after compute-console what they created, also after a failure.
+# left, and after compute-console what they created, also after a failure;
+# with the volume checks, the volume sandbox-verify-compute-volume once the
+# server is gone.
 # The console token reaches openssl on stdin alone, never an argument or a
 # line of the output.
 
@@ -65,11 +75,12 @@ compute_skip() {
 }
 
 # compute_unreadable <error>: reports compute-pool with the error of the read
-# of the pools, and the seven other checks as skipped.
+# of the pools, and the seven other checks and the volume_checks of
+# check_compute as skipped.
 compute_unreadable() {
 	report FAIL compute-pool "cannot read the NovaComputes of openstack: $1"
 	compute_skip compute-pool compute-chassis compute-metadata-agent compute-hypervisor \
-		compute-network compute-server compute-metadata compute-console
+		compute-network compute-server compute-metadata compute-console "${volume_checks[@]}"
 }
 
 # compute_agents_read: reads openstack network agent list -f json into
@@ -237,9 +248,12 @@ compute_network() {
 # compute_server: boots sandbox-verify-compute-server from the image
 # cirros-kvm and the flavor 1 of the module hypervisor-fixtures on the
 # network net of its caller, in the zone and on the host of the first node,
-# and reports the check compute-server. It returns 1 when the check failed.
+# with the user-data of volume_user_data when compute_volumes of its caller
+# is true, and reports the check compute-server. It returns 1 when the
+# check failed.
 compute_server() {
 	local out node zone status host fault i create_error=
+	local -a user_data=()
 	if ! out=$(openstack image show cirros-kvm -f value -c id 2>"$errfile"); then
 		report FAIL compute-server "the image cirros-kvm, which the module hypervisor-fixtures creates: $(os_error "$out")"
 		return 1
@@ -249,13 +263,17 @@ compute_server() {
 		return 1
 	fi
 	IFS=$'\t' read -r node zone < <(jq -r '.[0] | [.name, .zone] | @tsv' <<<"$compute_nodes")
+	if $compute_volumes; then
+		volume_user_data
+		user_data=(--user-data "$tmp/user-data")
+	fi
 
 	# The --wait of the CLI has no bound, so the create returns at once, and
 	# the status is read, and again after each of up to 300 pauses of 2 s,
 	# until the server is ACTIVE or ERROR. The error of the create counts only
 	# when there is no server to show.
 	if ! out=$(openstack server create --image cirros-kvm --flavor 1 --network "$net" \
-		--availability-zone "$zone:$node" -f value -c id sandbox-verify-compute-server 2>"$errfile"); then
+		--availability-zone "$zone:$node" "${user_data[@]}" -f value -c id sandbox-verify-compute-server 2>"$errfile"); then
 		create_error=$(os_error "$out")
 	fi
 	for ((i = 0; ; i++)); do
@@ -391,19 +409,34 @@ compute_console() {
 }
 
 # compute_cleanup: deletes the server sandbox-verify-compute-server and waits
-# until it is gone, then the subnet and the network of the caller's subnet
-# and net, by their names or their ids.
+# until it is gone; when compute_volumes of the caller is true, waits up to
+# 120 s for the caller's volume to be available or gone and deletes it; then
+# the subnet and the network of the caller's subnet and net. Each goes by
+# its name or its id.
 compute_cleanup() {
 	os_quiet server delete --wait sandbox-verify-compute-server
+	if $compute_volumes; then
+		# Nova detaches the volume when it deletes the server, and a show of a
+		# volume that is gone fails, which ends the wait at once.
+		poll available 60 openstack volume show "$volume" -f value -c status || :
+		os_quiet volume delete "$volume"
+	fi
 	os_quiet subnet delete "$subnet"
 	os_quiet network delete "$net"
 }
 
 # check_compute: the eight compute checks, for the pools in openstack that
-# name COMPUTE_CLUSTER. Without the CRD of NovaCompute or without such a
-# pool it reports nothing.
+# name COMPUTE_CLUSTER, and the four volume checks beside the backend ceph1
+# of type RBD. Without the CRD of NovaCompute or without such a pool it
+# reports nothing. The volume is shown and deleted by its id once it exists.
 check_compute() {
 	local out net=sandbox-verify-compute-net subnet=sandbox-verify-compute-subnet
+	local volume=sandbox-verify-compute-volume compute_volumes=false
+	local -a volume_checks=()
+	if jq -e '(.spec.services.cinder.backends // []) | any(.name? == "ceph1" and .type? == "RBD")' >/dev/null 2>&1 <<<"$controlplane"; then
+		compute_volumes=true
+		volume_checks=(volume-attach volume-marker volume-rotation volume-reboot)
+	fi
 	if ! out=$(_hub_json get crd novacomputes.nova.openstack.c5c3.io --ignore-not-found); then
 		compute_unreadable "$out"
 		return
@@ -435,14 +468,17 @@ check_compute() {
 
 	compute_cleanup
 	if ! compute_network; then
-		compute_skip compute-network compute-server compute-metadata compute-console
+		compute_skip compute-network compute-server compute-metadata compute-console "${volume_checks[@]}"
 	elif [ "$compute_nodes" = '[]' ]; then
-		compute_skip compute-pool compute-server compute-metadata compute-console
+		compute_skip compute-pool compute-server compute-metadata compute-console "${volume_checks[@]}"
 	elif ! compute_server; then
-		compute_skip compute-server compute-metadata compute-console
+		compute_skip compute-server compute-metadata compute-console "${volume_checks[@]}"
 	else
 		compute_metadata
 		compute_console
+		if $compute_volumes; then
+			check_volume
+		fi
 	fi
 	compute_cleanup
 }
