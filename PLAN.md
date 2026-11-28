@@ -305,7 +305,7 @@ cluster uses the same ones, see
 | 6 | Metadata agent on compute | `nova-metadata.<suffix>`, port 443 | Instance metadata | Shared secret the ControlPlane copies, CA bundle the sandbox places |
 | 7 | Console proxy on management | VNC on the compute nodes' addresses | noVNC consoles | Node addresses on the Docker network |
 | 8 | `cinder-volume`, `cinder-backup` on management | Ceph monitors and OSDs on storage | Volumes and backups | The entry `ceph1` of `backends` and the target `cephbk` of `backupBackend` in the `ControlPlane`, which upstream projects into a `CinderBackend` and a `CinderBackupBackend`: the monitor `sandbox-storage-control-plane:3300`, the network `network.subnet`, the pool, the user and the key Secret of the key hand-off. See [Cinder on RBD](#cinder-on-rbd) |
-| 9 | QEMU on compute | Ceph monitors and OSDs on storage | Attached RBD volumes | libvirt secret defined from the `cinder` key |
+| 9 | QEMU on compute | Ceph monitors and OSDs on storage | Attached RBD volumes | The monitor, the image `volumes/volume-<id>` and the user `cinder` that Cinder hands Nova with each attachment, and the libvirt secret `090e4a3c-6c20-4e74-82dc-1a70382babe8` of `secretUUID` of `ceph1`, which the container `ceph-secret` of libvirt defines from `openstack/ceph-client-cinder` of the module `ceph-libvirt-secret`. See [Volumes on the hypervisor](#volumes-on-the-hypervisor) |
 | 10 | External Secrets on storage | OpenBao on management, `openbao.<a-b-c-d>.nip.io:8200` | Push the client keys | Client certificate `openbao-client-storage` for OpenBao's mutual TLS, copied from the hub; auth mount `kubernetes/storage`, role `push-ceph-keys` for `rook-ceph/ceph-keys-push`, policy `push-ceph-keys` |
 | 11 | External Secrets on compute | OpenBao on management, `openbao.<a-b-c-d>.nip.io:8200` | Read the `cinder` key for libvirt | Client certificate `openbao-client-compute` for OpenBao's mutual TLS, copied from the hub; auth mount `kubernetes/hypervisor`, role `read-ceph-client-cinder` for `openstack/ceph-keys-read`, the sandbox policy `read-ceph-client-cinder`, which reads `ceph/client-cinder` alone |
 | 12 | OpenBao on management | Kubernetes APIs of storage and compute | Token review for 10 and 11 | `auth/kubernetes/storage/config` and `auth/kubernetes/hypervisor/config`, which the upstream bootstrap leaves unwritten and the Job `openbao-remote-auth` writes from the API server and CA that `make up` carries in the ConfigMap `flux-system/openbao-remote-auth`. The review uses the token of the login itself, and the account that logs in holds `system:auth-delegator` on its cluster |
@@ -904,6 +904,9 @@ an RBD client in a pod on `sandbox-management` writes an image to the pool
 monitor keeps its address when its pod is replaced, and the sandbox then
 grows from one OSD to three
 ([ADR-0036](docs/adr/0036-prove-the-storage-cluster-with-an-rbd-client-on-the-management-cluster-and-a-growth-to-three-osds.md)).
+The other half of point 2, the reach of QEMU on the compute node, is proved
+by `volume-attach` and `volume-marker` in `tests/host/full.bats`, see
+[Volumes on the hypervisor](#volumes-on-the-hypervisor).
 
 Seven states need to be known:
 
@@ -1036,13 +1039,15 @@ Rook rewrites `rook-ceph-client-cinder`, the PushSecret writes OpenBao
 within its refresh of one minute, and the ExternalSecret updates
 `openstack/ceph-client-cinder` within its own.
 
-`tests/host/storage-keys.bats` proves point 3 for both remote mounts. The
-consumer on the compute cluster, the module `ceph-libvirt-secret`, is
-[#18](https://github.com/C5C3/sandbox/issues/18), so the test stands in for
-it with scratch objects in `openstack` on `sandbox-compute` under the names
-it takes: the ServiceAccount `ceph-keys-read`, the role
-`read-ceph-client-cinder` and the Secret `flux-system/openbao-client-compute`
-([ADR-0041](docs/adr/0041-prove-the-compute-half-of-point-3-with-a-scratch-externalsecret.md)).
+`tests/host/storage-keys.bats` proves point 3 for both remote mounts. On
+the compute cluster it runs the module `ceph-libvirt-secret` of
+[Volumes on the hypervisor](#volumes-on-the-hypervisor), which reads the
+`cinder` key as the ServiceAccount `ceph-keys-read` with the role
+`read-ceph-client-cinder` and the client certificate of
+`flux-system/openbao-client-compute`, and one scratch ExternalSecret for the
+`cinder-backup` key, which the policy refuses
+([ADR-0041](docs/adr/0041-prove-the-compute-half-of-point-3-with-a-scratch-externalsecret.md),
+[ADR-0044](docs/adr/0044-read-the-cinder-key-on-the-compute-cluster-with-upstreams-keys-pull-on-kubernetes-hypervisor.md)).
 
 Five states need to be known:
 
@@ -1109,9 +1114,9 @@ names the Service of the monitor in its own cluster. `networks` is
 OSDs answer, where upstream names the pod and service networks of its
 shoot; the stage of `controlplane` substitutes it from `cluster-vars`. The
 pools, the users and the key Secrets stay as upstream has them, and so does
-the `secretUUID` of `ceph1`, the libvirt secret a hypervisor defines
-([#18](https://github.com/C5C3/sandbox/issues/18)), which nothing on the
-management cluster reads. The monitor is the one place an entry names its
+the `secretUUID` of `ceph1`, the libvirt secret a hypervisor defines (see
+[Volumes on the hypervisor](#volumes-on-the-hypervisor)), which nothing on
+the management cluster reads. The monitor is the one place an entry names its
 storage cluster: a backend on another Ceph is another module that appends
 another entry.
 
@@ -1188,6 +1193,91 @@ Six states need to be known:
   ([ADR-0040](docs/adr/0040-rotate-a-ceph-client-key-by-its-key-generation-with-flux-creating-the-clients-once.md)).
   A run that fails after the patch leaves the raised generation, and the
   next run rotates once more.
+
+### Volumes on the hypervisor
+
+A server on `sandbox-compute` attaches an RBD volume of `sandbox-storage`:
+QEMU on the compute node opens the image over path 9 of
+[Interfaces between the clusters](#interfaces-between-the-clusters), with
+the `cinder` key that path 11 brings from OpenBao. The profile `full` runs
+it, beside the services of `storage` and the compute pool.
+
+The module `ceph-libvirt-secret` is upstream's
+`vendor/cobaltcore/deploy/overlays/metal-stack/ceph/cluster/keys-pull.yaml`,
+the control-plane half of the key hand-off, on the compute cluster
+([ADR-0044](docs/adr/0044-read-the-cinder-key-on-the-compute-cluster-with-upstreams-keys-pull-on-kubernetes-hypervisor.md)).
+It changes four things, as `key-push` does for the storage half: the Secret
+`openstack/ceph-keys-read-client-tls`, substituted from
+`flux-system/openbao-client-compute`, takes the place of upstream's
+Certificate, because the compute cluster has no `openbao-ca-issuer`; the
+ExternalSecret of the `cinder-backup` key goes, because the policy
+`read-ceph-client-cinder` does not grant it; the SecretStore dials
+`openbao.<a-b-c-d>.nip.io:8200` and logs in on `kubernetes/hypervisor` as
+the role `read-ceph-client-cinder`; and `openstack/ceph-keys-read` holds
+`system:auth-delegator`. The ExternalSecret `ceph-client-cinder` creates
+`openstack/ceph-client-cinder` with `userKey` alone, refreshed every minute.
+The container `ceph-secret` of upstream's libvirt DaemonSet mounts that
+Secret and defines the libvirt secret `090e4a3c-6c20-4e74-82dc-1a70382babe8`
+for `client.cinder` from it, the `secretUUID` of `ceph1`, which Cinder hands
+Nova with every attachment. The stage `compute-ceph-libvirt-secret` runs
+after `compute-access`, `compute-controllers` and
+`management-openbao-remote-auth`, names no stage of the storage cluster, as
+`management-ceph-keys` does, and waits up to 30 minutes for the first key.
+`nova-compute` calls Cinder's public endpoint behind the Gateway to attach
+and detach a volume, so the pool `lab` of
+[The compute pool](#the-compute-pool) points `cafile` of `[cinder]` at the
+CA of the mirrored contract, as it does for its other client sections.
+
+`make verify` checks the path with four checks after those of the compute
+pool, see [Planned command surface](#planned-command-surface)
+([ADR-0045](docs/adr/0045-check-volumes-on-the-hypervisor-with-a-marker-the-guest-writes-and-a-hard-reboot-after-a-rotation-of-the-cinder-key.md)).
+`volume-attach` attaches a volume of `ceph1` to the server of the compute
+checks and finds its image, a monitor on port 3300 and the libvirt secret in
+the domain on the node. `volume-marker` finds in the console log that the
+guest wrote a marker to the volume and read it back, and finds the image on
+`sandbox-storage` starting with it. `volume-rotation` raises `keyGeneration`
+of the `CephClient` `cinder` and follows the new key into `openstack` on
+both clusters, through the rollout of the volume service, and into the
+libvirt secret. `volume-reboot` reboots the server hard and finds the guest
+of the new boot reading the marker. `tests/host/full.bats` runs the
+profile, `make verify` and the module taken off.
+
+Five states need to be known:
+
+- **The key has not arrived.** The stage `compute-ceph-libvirt-secret`
+  waits for the ExternalSecret, which waits for the Ceph of the storage
+  cluster and the push of its key, and `ceph-secret` logs that it waits for
+  `openstack/ceph-client-cinder` and defines no libvirt secret. The first
+  `make up PROFILE=full` brings Ceph up and needs
+  `SANDBOX_STAGE_TIMEOUT=3600`.
+- **The SecretStore is refused.** `openbao-ceph-store` on `sandbox-compute`
+  stays not Ready with the generic `unable to create client`; the error
+  OpenBao returned, such as `permission denied` or
+  `service account name not authorized`, is only in the log of the
+  External Secrets controller there:
+
+  ```bash
+  kubectl --kubeconfig .sandbox/kubeconfig/compute.yaml -n external-secrets logs -l app.kubernetes.io/name=external-secrets --tail=-1
+  ```
+
+- **The module is taken off.** Flux removes the SecretStore, the
+  ExternalSecret with its Secret, the client certificate, the
+  ServiceAccount and the binding, and `ceph-secret` logs
+  `undefined libvirt secret 090e4a3c-6c20-4e74-82dc-1a70382babe8 because openstack/ceph-client-cinder is gone`.
+  A domain that opens an RBD volume after that has no key to present.
+- **Every `make verify` rotates the key.** It raises `keyGeneration` of
+  `cinder` by one, and Flux leaves it there
+  ([ADR-0040](docs/adr/0040-rotate-a-ceph-client-key-by-its-key-generation-with-flux-creating-the-clients-once.md)).
+  The volume service rolls, with `cephbk` the backup service too, and the
+  hard reboot hits `sandbox-verify-compute-server` alone. A run that fails
+  after the patch leaves the raised generation, and the next run rotates
+  once more.
+- **The user-data runs once per instance.** cirros 0.6.3 runs a `#!`
+  user-data on the first boot of an instance only, and a hard reboot keeps
+  its semaphore, so the user-data of `make verify` installs a boot script,
+  `/etc/rc3.d/S96-sandbox-verify-volume`, that reads the volume at every
+  later boot. A server of your own needs the same for code after a reboot;
+  upstream's `hack/lab-chaos.sh` assumes otherwise.
 
 ## Modules
 
@@ -1324,7 +1414,7 @@ Three states of `remote-compute` and `hypervisor-fixtures` need to be known:
 | `libvirt` | The ClusterIssuer `selfsigned-cluster-issuer`, the libvirt CA and Issuer, the libvirt DaemonSet and its ConfigMap of upstream, with a `host-prepare.sh` that runs guests under TCG on a node without `/dev/kvm`. The DaemonSet runs in `openstack`, which `access` creates | `access`, `controllers`, `node-prep` | 4 |
 | `kvm-node-agent` | Upstream's kna chart, released from the hub: the `OCIRepository` `kvm-node-agent` and the `HelmRelease` `compute-kvm-node-agent` in `flux-system` of the management cluster, which installs it in `hypervisor-system`. Helm does not wait for its pod | `libvirt` | 4 |
 | `hypervisor-operator` | Upstream's hvo chart, released from the hub: the `OCIRepository` `openstack-hypervisor-operator`, an `ExternalSecret` that copies hvo's auth Secret into `flux-system`, and the `HelmRelease` `compute-hypervisor-operator`, which installs hvo in `openstack` with the sandbox CA in `SSL_CERT_FILE` | `libvirt`, `trust`, `hypervisor-fixtures` on management | 4 |
-| `ceph-libvirt-secret` | ExternalSecret for the `cinder` key that the `ceph-secret` container of libvirt reads | `openbao-remote-auth` on management | 5 |
+| `ceph-libvirt-secret` | Upstream's `keys-pull.yaml` on the compute cluster: the SecretStore `openbao-ceph-store` at `openbao.<a-b-c-d>.nip.io:8200` on `kubernetes/hypervisor` as the role `read-ceph-client-cinder`, and the ExternalSecret `ceph-client-cinder`, whose Secret the container `ceph-secret` of libvirt reads. Upstream's Certificate gives way to the Secret `ceph-keys-read-client-tls`, substituted from `flux-system/openbao-client-compute`, the ExternalSecret of `cinder-backup` goes, and `ceph-keys-read` holds `system:auth-delegator`. See [Volumes on the hypervisor](#volumes-on-the-hypervisor) | `access`, `controllers`, `openbao-remote-auth` on management | 5 |
 
 ## Profiles
 
@@ -1360,7 +1450,14 @@ cluster, and `block-devices`, `rook-crds`, `rook-operator`,
 modules, 18 of them with a stage, without a switch. Keystone and Cinder
 run on the TLS bus, without Glance and so without `objectstore`, and
 without the orders; the switch `cinder-backup` adds the backup target
-`cephbk`.
+`cephbk`. `full` adds to the modules of `storage` on the management cluster
+`objectstore`, the services `placement`, `neutron` and `nova`, and
+`remote-compute`, `hypervisor-fixtures` and `compute-pool`, turns on the
+switch `glance`, keeps the six modules of `storage` on the storage cluster,
+and runs on the compute cluster `access`, `controllers`, `node-prep`,
+`trust`, `libvirt`, `kvm-node-agent`, `hypervisor-operator` and
+`ceph-libvirt-secret`: 36 modules, 29 of them with a stage, on the TLS
+bus; the switch `cinder-backup` adds `cephbk` as it does to `storage`.
 
 | Profile | Clusters | What runs | Evaluates |
 | --- | --- | --- | --- |
@@ -1559,7 +1656,7 @@ make vendor                 # check out the paths of upstream at the pin into ve
 make validate               # render every root and stage against vendor/cobaltcore, check schemas and patches
 make test                   # the unit tests of the command layer
 make test-validate          # the tests of make validate on a fixture tree, with flux and kubeconform
-make test-host              # the lifecycle, the profiles gateway, platform, identity and controlplane, controlplane on the TLS bus, the compute cluster attached to the control plane, the hypervisor node, the compute pool, the storage cluster, the key hand-off and the profile storage against a real Docker, each creating and removing a sandbox
+make test-host              # the lifecycle, the profiles gateway, platform, identity and controlplane, controlplane on the TLS bus, the compute cluster attached to the control plane, the hypervisor node, the compute pool, the storage cluster, the key hand-off and the profiles storage and full against a real Docker, each creating and removing a sandbox
 make down                   # delete clusters, registry, network, loop devices
 ```
 
@@ -1623,12 +1720,15 @@ Quick Start (ControlPlane):
 | Horizon | `horizon-login` logs in as `admin` through the login form with curl |
 | Cinder on RBD | `rbd-backend` finds within 300 s a pool of `@ceph1#` and the `cinder-volume` service on `controlplane-cinder@ceph1` `up`; `rbd-volume` creates a 1 GiB volume that is `available` within 120 s on `controlplane-cinder@ceph1#<pool>` and whose image in the pool `volumes` has 1 GiB in `rbd info`. With `cephbk`: `rbd-backup` writes 4 MiB into the image and backs the volume up within 600 s, with its image in the pool `backups`; `rbd-restore` restores the backup onto a second volume within 600 s and finds the first 4 MiB of both images the same; `rbd-rotation` raises `keyGeneration` of the `CephClient` `cinder-backup` by one, finds Ceph's new key in `openstack/ceph-client-cinder-backup` within 300 s and a rollout of `controlplane-cinder-backup` within 600 s, and backs the volume up again within 600 s |
 | Compute pool | `compute-pool` finds each `NovaCompute` that names `sandbox-compute` Ready and its nodes `Active`, `up` and `enabled`; `compute-chassis` and `compute-metadata-agent` find the `OVNChassis` and the `NeutronMetadataAgent` Ready and an alive agent of `ovn-controller` and `neutron-ovn-metadata-agent` on each node; `compute-hypervisor` finds the `Hypervisor` of each node on `sandbox-compute` onboarded within 600 s and the node in the aggregate of its zone; `compute-network` creates a network on `198.51.100.0/24` with the MTU 1442; `compute-server` boots a server from `cirros-kvm` and the flavor `1` to `ACTIVE` on the first node; `compute-metadata` finds in its console log, within 300 s, the instance id cirros read from the metadata service; `compute-console` opens the noVNC console of the server through the Gateway and receives the RFB greeting of its VNC |
+| Volumes on the hypervisor | `volume-attach` attaches a 1 GiB volume of `ceph1` to the server of the pool, `in-use` within 120 s, and finds in its domain the image, a monitor on port 3300 and the libvirt secret of `secretUUID`; `volume-marker` finds within 300 s in the console log the marker the guest wrote to the volume and read back, and the image on `sandbox-storage` starting with it; `volume-rotation` raises `keyGeneration` of the `CephClient` `cinder` by one, finds Ceph's new key in `openstack/ceph-client-cinder` on `sandbox-management` and `sandbox-compute` within 300 s each, a rollout of `controlplane-cinder-volume-ceph1`, and of `controlplane-cinder-backup` when it exists, within 600 s, and the digest of the new key in the log of `ceph-secret` within 300 s; `volume-reboot` reboots the server hard and finds within 900 s the guest of a new boot reading the marker |
 | Orders | `orders-ready` finds the orders of the assigned namespaces `Ready`, `orders-secrets` the Secret beside each that delivers one, `orders-converge` orders a scratch set, `orders-rotation` watches its application credential rotate, `orders-teardown` deletes the scratch set and finds nothing left |
 
 On `controlplane` that is 21 checks, on `identity` 7, on `storage` 6 and 9
-with `cinder-backup`, and on the profile of the host test of the compute
-pool 18: the ten of Keystone, Glance, Placement, Neutron and Nova and the
-eight of the pool. The RBD checks run after those of the services and
+with `cinder-backup`, on the profile of the host test of the compute pool
+18: the ten of Keystone, Glance, Placement, Neutron and Nova and the eight
+of the pool, and on `full` 26 and 29 with `cinder-backup`: the twelve of
+Keystone, Glance, Placement, Neutron, Cinder and Nova, the two RBD checks,
+the eight of the pool and the four volume checks. The RBD checks run after those of the services and
 before those of the pool whenever the `ControlPlane` declares the backend
 `ceph1` of type `RBD`, the last three when it also declares the backup
 target `cephbk`, and are the checks of Part 1 Step 4 and Part 2 Steps 7, 10
@@ -1659,7 +1759,23 @@ A check whose input an earlier check failed to create reports
 `FAIL <check>: skipped, <earlier check> failed`, so they are always eight.
 Their waits are bounded at 600 s for the onboarding, 600 s for the
 server's boot and 300 s for the console log. The console token reaches
-`openssl` on stdin and appears in no argument and no line. The five order
+`openssl` on stdin and appears in no argument and no line. The four volume
+checks run after those of the pool whenever the `ControlPlane` also
+declares the backend `ceph1` of type `RBD`, and are Part 2 Step 7 and, for
+one node, Step 11 of upstream's Quick Start (metal-stack), with a hard
+reboot in place of the live migration
+([ADR-0045](docs/adr/0045-check-volumes-on-the-hypervisor-with-a-marker-the-guest-writes-and-a-hard-reboot-after-a-rotation-of-the-cinder-key.md)).
+The server then boots with a user-data that writes the marker and installs
+a boot script that reads it at every later boot. A failed `volume-attach`
+reports `volume-marker` and `volume-reboot` as skipped and still runs
+`volume-rotation`, and a failed `volume-marker` or `volume-rotation` skips
+`volume-reboot`, so they are always four; a skip of the pool's checks skips
+them too. Their scratch object is the volume
+`sandbox-verify-compute-volume`, deleted after the server once it is
+`available` or gone. No key reaches an argument or a line: `volume-rotation`
+compares the sha256 of `userKey` on both clusters with that of
+`ceph auth get-key client.cinder`, computed in the toolbox. Their waits are
+bounded at 3240 s, or 4140 s with `controlplane-cinder-backup`. The five order
 checks run after those of the services and the pool whenever the
 `ControlPlane` assigns a namespace on the management cluster, and are the
 checks of Part 1 of upstream's Quick Start (Orders). The first two only read the orders they
@@ -1691,7 +1807,9 @@ answer after it sent the restore. No check passes
 0 of 0 checks and exits 0. Both targets read the hub, `compute-hypervisor`
 also `sandbox-compute` and the `rbd-` checks also `sandbox-storage`, each
 with its kubeconfig file, and `rbd-rotation` patches the `CephClient`
-`cinder-backup` there, so they work with any `PROFILE` and `CONFIG`. `make verify`, like the `openstack` calls after
+`cinder-backup` there; the volume checks read `sandbox-compute`, run `virsh`
+in its libvirt pod and patch the `CephClient` `cinder` on `sandbox-storage`.
+So they work with any `PROFILE` and `CONFIG`. `make verify`, like the `openstack` calls after
 `make env`, needs the resolver of the host to answer the nip.io names.
 
 With `switches.resolver-fallback` on, `make up` prints the resolver settings

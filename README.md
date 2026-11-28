@@ -171,36 +171,29 @@ Everything created here shows in Horizon as well, under Project and Admin.
 
 ## 5. A server on a KVM hypervisor
 
-The profile `full`, with servers on KVM and RBD volumes, is not built yet
-([#18](https://github.com/C5C3/sandbox/issues/18)). Until then, the profile
-of the host test `tests/host/compute-pool.bats` runs a real hypervisor:
-Keystone, Glance, Placement, Neutron and Nova on the TLS message bus of
-`sandbox-management`, and one KVM hypervisor node on the cluster
-`sandbox-compute`. It has no Horizon.
+The profile `full` runs servers on a real hypervisor with RBD volumes,
+across all three clusters: Keystone, Glance, Placement, Neutron, Cinder and
+Nova on the TLS message bus of `sandbox-management`, the volumes of Cinder
+on the Ceph of `sandbox-storage`, and one KVM hypervisor node on
+`sandbox-compute`. It has no Barbican and no Horizon.
 
 It runs on a different message bus than `controlplane`, and a running
 `ControlPlane` cannot change its bus, so tear the sandbox down first. The
-profile lives outside the tree, in a directory that
-`SANDBOX_PROFILE_DIR` names:
+first `make up` pulls the images of Ceph and the hypervisor and brings Ceph
+up before the control plane, so it needs a longer timeout:
 
 ```bash
 make down
-scripts/preflight.sh management compute    # /dev/kvm and the modules of the hypervisor
-mkdir -p ~/sandbox-profiles
-cat >~/sandbox-profiles/kvm.yaml <<'EOF'
-clusters: [management, compute]
-modules:
-  management: [crds, controllers, loadbalancer, pki, gateway, openbao, objectstore, platform, sizing, messaging-tls, controlplane, placement, neutron, nova, remote-compute, hypervisor-fixtures, compute-pool]
-  compute: [access, controllers, node-prep, trust, libvirt, kvm-node-agent, hypervisor-operator]
-switches:
-  glance: true
-EOF
-SANDBOX_PROFILE_DIR=$HOME/sandbox-profiles SANDBOX_STAGE_TIMEOUT=3600 make up PROFILE=kvm
+scripts/preflight.sh management storage compute    # /dev/kvm, the modules of the hypervisor and the loop module
+SANDBOX_STAGE_TIMEOUT=3600 make up PROFILE=full
 ```
 
 After `make up`, the hypervisor operator onboards the node. `make verify`
-runs 18 checks here: it waits up to 600 s for the onboarding, then boots a
-server of its own, checks it and deletes it.
+runs 26 checks here: it waits up to 600 s for the onboarding, boots a server
+of its own, attaches a volume to it, checks both and deletes them. Every
+`make verify` on `full` also rotates the `cinder` key of Ceph and
+hard-reboots that server, its own and no other, to show that the server
+reads its volume with the new key.
 
 ```bash
 export KUBECONFIG=$PWD/.sandbox/kubeconfig/management.yaml
@@ -211,13 +204,17 @@ openstack hypervisor list
 openstack network create demo-net
 openstack subnet create --network demo-net --subnet-range 198.51.100.0/24 demo-subnet
 openstack server create --image cirros-kvm --flavor 1 --network demo-net --wait demo-vm
+openstack volume create --size 1 demo-vol
+openstack volume show demo-vol -f value -c status    # available after a few seconds
+openstack server add volume demo-vm demo-vol
 openstack console log show demo-vm
 openstack console url show --novnc demo-vm
 ```
 
-The image `cirros-kvm` and the flavor `1` come with the profile. The noVNC
+The image `cirros-kvm` and the flavor `1` come with the profile. The volume
+lives on the backend `ceph1`, and the guest sees it as `/dev/vdb`. The noVNC
 URL opens in the browser under `https://nova-console.172-30-255-10.nip.io`,
-with the same CA as Horizon; cirros logs in as `cirros` with the password
+with the sandbox CA; cirros logs in as `cirros` with the password
 `gocubsgo`. The sandbox has no provider network and no floating IPs, so the
 console is the way into a server.
 
@@ -245,7 +242,8 @@ again.
 | `identity` | management | Keystone on the TLS message bus and the orders of the owner `workflow` |
 | `controlplane` | management | All eight services, Cinder on NFS, a fake compute, the orders |
 | `storage` | management, storage | Keystone and Cinder on the Ceph of the storage cluster, the Ceph keys handed over through OpenBao |
-| `full`, `parity` | management, storage, compute | Planned: [#18](https://github.com/C5C3/sandbox/issues/18), [#20](https://github.com/C5C3/sandbox/issues/20) |
+| `full` | management, storage, compute | Keystone, Glance, Placement, Neutron, Cinder on the Ceph of the storage cluster and Nova on one KVM hypervisor node; servers attach RBD volumes |
+| `parity` | management, storage, compute | Planned: [#20](https://github.com/C5C3/sandbox/issues/20) |
 
 The switches in `config.yaml` add parts, such as `cinder-backup` to
 `storage`, or change sizes, such as `osd-count` and `hypervisor-nodes`. A
