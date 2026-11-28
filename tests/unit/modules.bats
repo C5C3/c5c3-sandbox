@@ -1108,6 +1108,49 @@ LAB=vendor/cobaltcore/deploy/overlays/metal-stack/controlplane/controlplane-lab.
 			{apiVersion: "external-secrets.io/v1alpha1", kind: "PushSecret", current: $ready}]')" ]
 }
 
+@test "the module ceph-libvirt-secret applies upstream's keys-pull.yaml without its Certificate and the cinder-backup key, its SecretStore on the published OpenBao, kubernetes/hypervisor and read-ceph-client-cinder, the client certificate from the hub and the auth-delegator binding" {
+	local dir=$SANDBOX_ROOT/compute/ceph-libvirt-secret file
+	[ "$(yq -o=json -I=0 '.resources' "$dir/kustomization.yaml")" = \
+		'["../../vendor/cobaltcore/deploy/overlays/metal-stack/ceph/cluster/keys-pull.yaml","client-tls.yaml","auth-delegator.yaml"]' ]
+	for file in $(yq '.resources[]' "$dir/kustomization.yaml"); do
+		[ -f "$dir/$file" ]
+	done
+	[ "$(yq '.patches | length' "$dir/kustomization.yaml")" = 3 ]
+	[ "$(yq '.patches[0].patch' "$dir/kustomization.yaml" | yq -o=json -I=0 '.')" = \
+		'{"apiVersion":"cert-manager.io/v1","kind":"Certificate","metadata":{"name":"ceph-keys-read-client-tls","namespace":"openstack"},"$patch":"delete"}' ]
+	[ "$(yq '.patches[1].patch' "$dir/kustomization.yaml" | yq -o=json -I=0 '.')" = \
+		'{"apiVersion":"external-secrets.io/v1","kind":"ExternalSecret","metadata":{"name":"ceph-client-cinder-backup","namespace":"openstack"},"$patch":"delete"}' ]
+	[ "$(yq -o=json -I=0 '.patches[2].target' "$dir/kustomization.yaml")" = \
+		'{"group":"external-secrets.io","version":"v1","kind":"SecretStore","name":"openbao-ceph-store","namespace":"openstack"}' ]
+	[ "$(yq '.patches[2].patch' "$dir/kustomization.yaml" | yq -o=json -I=0 '.')" = \
+		'[{"op":"replace","path":"/spec/provider/vault/server","value":"https://openbao.${ADDRESSES_OPENBAO//./-}.nip.io:8200"},{"op":"replace","path":"/spec/provider/vault/auth/kubernetes/mountPath","value":"kubernetes/hypervisor"},{"op":"replace","path":"/spec/provider/vault/auth/kubernetes/role","value":"read-ceph-client-cinder"}]' ]
+	[ "$(yq -o=json -I=0 '[.kind, .type, .metadata, .data]' "$dir/client-tls.yaml")" = \
+		'["Secret","kubernetes.io/tls",{"name":"ceph-keys-read-client-tls","namespace":"openstack"},{"tls.crt":"${OPENBAO_CLIENT_CRT_B64}","tls.key":"${OPENBAO_CLIENT_KEY_B64}","ca.crt":"${OPENBAO_CA_B64}"}]' ]
+	[ "$(yq -o=json -I=0 '[.kind, .metadata.name, .roleRef, .subjects]' "$dir/auth-delegator.yaml")" = \
+		'["ClusterRoleBinding","ceph-keys-read-auth-delegator",{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:auth-delegator"},[{"kind":"ServiceAccount","name":"ceph-keys-read","namespace":"openstack"}]]' ]
+	# Upstream's file holds the Certificate and the ExternalSecret the patches
+	# delete, the ServiceAccount the binding names, and the ExternalSecret of
+	# the cinder key that stays.
+	[ "$(yq ea -o=json -I=0 '[select(.kind == "Certificate" or .kind == "ServiceAccount" or .kind == "ExternalSecret") | .kind + "/" + .metadata.namespace + "/" + .metadata.name]' \
+		"$SANDBOX_ROOT/vendor/cobaltcore/deploy/overlays/metal-stack/ceph/cluster/keys-pull.yaml")" = \
+		'["ServiceAccount/openstack/ceph-keys-read","Certificate/openstack/ceph-keys-read-client-tls","ExternalSecret/openstack/ceph-client-cinder","ExternalSecret/openstack/ceph-client-cinder-backup"]' ]
+}
+
+@test "the stage compute-ceph-libvirt-secret meets the stage contract, applies the module on sandbox-compute after access, controllers and openbao-remote-auth, substitutes cluster-vars and the Secret openbao-client-compute, and waits for the SecretStore and the ExternalSecret" {
+	local stage=$SANDBOX_ROOT/clusters/compute/ceph-libvirt-secret/stage.yaml ready
+	run stage_contract "$SANDBOX_ROOT" compute/ceph-libvirt-secret
+	echo "point $output"
+	[ "$status" -eq 0 ]
+	[ "$(yq -o=json -I=0 '[.spec.dependsOn[].name]' "$stage")" = \
+		'["compute-access","compute-controllers","management-openbao-remote-auth"]' ]
+	[ "$(yq -o=json -I=0 '[.spec.path, .spec.interval, .spec.retryInterval, .spec.timeout, .spec.kubeConfig, .spec.postBuild]' "$stage")" = \
+		'["./compute/ceph-libvirt-secret","10m","1m","30m",{"secretRef":{"name":"kubeconfig-compute"}},{"substituteFrom":[{"kind":"ConfigMap","name":"cluster-vars"},{"kind":"Secret","name":"openbao-client-compute"}]}]' ]
+	ready="status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')"
+	[ "$(yq -o=json -I=0 '.spec.healthCheckExprs' "$stage")" = \
+		"$(jq -n -c --arg ready "$ready" '[{apiVersion: "external-secrets.io/v1", kind: "SecretStore", current: $ready},
+			{apiVersion: "external-secrets.io/v1", kind: "ExternalSecret", current: $ready}]')" ]
+}
+
 @test "the module ceph-cluster applies upstream's cluster, pools, clients and toolbox without the key hand-off, and the pool .mgr" {
 	local upstream=../../vendor/cobaltcore/deploy/overlays/metal-stack/ceph/cluster file
 	[ "$(yq -o=json -I=0 '.resources' "$SANDBOX_ROOT/storage/ceph-cluster/kustomization.yaml")" = \

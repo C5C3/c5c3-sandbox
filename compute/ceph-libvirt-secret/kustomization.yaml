@@ -1,0 +1,64 @@
+# The module ceph-libvirt-secret on sandbox-compute: the compute half of the
+# key hand-off. Upstream's keys-pull.yaml reads the cinder key that the
+# module key-push of the storage cluster writes to OpenBao into the Secret
+# openstack/ceph-client-cinder, with userKey alone, refreshed every minute.
+# The container ceph-secret of upstream's libvirt DaemonSet mounts that
+# Secret and defines the libvirt secret 090e4a3c-6c20-4e74-82dc-1a70382babe8
+# for client.cinder from it. Upstream runs the file on its management
+# cluster; here it runs on sandbox-compute, so the module changes four
+# things:
+#
+#   - The client certificate for OpenBao's mutual TLS comes from the hub, in
+#     client-tls.yaml, because the compute cluster has no openbao-ca-issuer.
+#     The stage substitutes it from the Secret
+#     flux-system/openbao-client-compute (ADR-0039); upstream's Certificate
+#     goes.
+#   - The ExternalSecret ceph-client-cinder-backup goes: the policy
+#     read-ceph-client-cinder grants ceph/client-cinder alone, so it would
+#     never turn Ready, and libvirt reads no other key.
+#   - The SecretStore dials OpenBao under its published name,
+#     openbao.<a-b-c-d>.nip.io:8200, and logs in on kubernetes/hypervisor as
+#     the role read-ceph-client-cinder, which the module openbao-remote-auth
+#     writes for openstack/ceph-keys-read.
+#   - The ServiceAccount ceph-keys-read holds system:auth-delegator, because
+#     OpenBao reviews its token with that token itself (ADR-0038).
+#
+# The ServiceAccount ceph-keys-read and the ExternalSecret ceph-client-cinder
+# stay as upstream has them.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../vendor/cobaltcore/deploy/overlays/metal-stack/ceph/cluster/keys-pull.yaml
+  - client-tls.yaml
+  - auth-delegator.yaml
+patches:
+  - patch: |
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: ceph-keys-read-client-tls
+        namespace: openstack
+      $patch: delete
+  - patch: |
+      apiVersion: external-secrets.io/v1
+      kind: ExternalSecret
+      metadata:
+        name: ceph-client-cinder-backup
+        namespace: openstack
+      $patch: delete
+  - target:
+      group: external-secrets.io
+      version: v1
+      kind: SecretStore
+      name: openbao-ceph-store
+      namespace: openstack
+    patch: |
+      - op: replace
+        path: /spec/provider/vault/server
+        value: "https://openbao.${ADDRESSES_OPENBAO//./-}.nip.io:8200"
+      - op: replace
+        path: /spec/provider/vault/auth/kubernetes/mountPath
+        value: kubernetes/hypervisor
+      - op: replace
+        path: /spec/provider/vault/auth/kubernetes/role
+        value: read-ceph-client-cinder
