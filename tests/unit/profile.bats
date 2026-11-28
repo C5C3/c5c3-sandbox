@@ -466,3 +466,29 @@ switches_on() {
 	[ "$status" -eq 0 ]
 	[ "$output" = $'block-devices\nrook-crds\nrook-operator\nceph-cluster\ncontrollers\nkey-push' ]
 }
+
+@test "profile_load loads full with the three clusters, its 22, 6 and 8 modules with glance and 15, 6 and 8 stages" {
+	export SANDBOX_PROFILE=full
+	profile_load
+	[ "$SANDBOX_PROFILE_CLUSTERS" = "management storage compute" ]
+
+	config_load
+	run cluster_modules management
+	[ "$status" -eq 0 ]
+	[ "$output" = $'crds\ncontrollers\nloadbalancer\npki\ngateway\nopenbao\nobjectstore\nplatform\nsizing\nmessaging-tls\ncontrolplane\nplacement\nneutron\ncinder\ncinder-rbd\nnova\nopenbao-remote-auth\nceph-keys\nremote-compute\nhypervisor-fixtures\ncompute-pool\nglance' ]
+	run cluster_modules storage
+	[ "$status" -eq 0 ]
+	[ "$output" = $'block-devices\nrook-crds\nrook-operator\nceph-cluster\ncontrollers\nkey-push' ]
+	run cluster_modules compute
+	[ "$status" -eq 0 ]
+	[ "$output" = $'access\ncontrollers\nnode-prep\ntrust\nlibvirt\nkvm-node-agent\nhypervisor-operator\nceph-libvirt-secret' ]
+	run cluster_stages management
+	[ "$status" -eq 0 ]
+	[ "$output" = $'crds\ncontrollers\nloadbalancer\npki\ngateway\nopenbao\nobjectstore\nplatform\nsizing\nmessaging-tls\ncontrolplane\nopenbao-remote-auth\nceph-keys\nhypervisor-fixtures\ncompute-pool' ]
+	run cluster_stages storage
+	[ "$status" -eq 0 ]
+	[ "$output" = $'block-devices\nrook-crds\nrook-operator\nceph-cluster\ncontrollers\nkey-push' ]
+	run cluster_stages compute
+	[ "$status" -eq 0 ]
+	[ "$output" = $'access\ncontrollers\nnode-prep\ntrust\nlibvirt\nkvm-node-agent\nhypervisor-operator\nceph-libvirt-secret' ]
+}
