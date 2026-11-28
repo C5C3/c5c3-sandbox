@@ -4,26 +4,26 @@
 # scratch profile keys, which lives outside the tree in the test's
 # directory: management with the modules up to openbao, openbao-remote-auth
 # and ceph-keys, storage with the Ceph of tests/host/storage-ceph.bats,
-# controllers and key-push, and compute with controllers alone. It checks
-# the log of make up, the published OpenBao and its mutual TLS from the
-# host, the auth config of kubernetes/storage and kubernetes/hypervisor,
-# External Secrets on sandbox-storage without cert-manager, the push of
-# both keys and their arrival in openstack, the refusal of an account the
-# role does not bind, the compute mount with the scratch objects of
-# tests/host/fixtures/storage-keys-compute.yaml in place of the module of
-# #18 (ADR-0041), a rotation by keyGeneration, a second make up, make
-# footprint and make down. It needs a host that passes the host check for
-# all three roles, has more than 10 % of the filesystem under Docker free,
-# resolves nip.io names to private addresses and reaches ghcr.io,
-# charts.rook.io, charts.external-secrets.io, docker.io and quay.io,
-# refuses to start while a sandbox exists and ends with make down.
+# controllers and key-push, and compute with access, controllers and
+# ceph-libvirt-secret. It checks the log of make up, the published OpenBao
+# and its mutual TLS from the host, the auth config of kubernetes/storage
+# and kubernetes/hypervisor, External Secrets on sandbox-storage without
+# cert-manager, the push of both keys and their arrival in openstack, the
+# refusal of an account the role does not bind, the compute mount with the
+# module ceph-libvirt-secret and the scratch ExternalSecret of
+# tests/host/fixtures/storage-keys-compute.yaml, which the policy refuses
+# (ADR-0041), a rotation by keyGeneration, a second make up, make footprint
+# and make down. It needs a host that passes the host check for all three
+# roles, has more than 10 % of the filesystem under Docker free, resolves
+# nip.io names to private addresses and reaches ghcr.io, charts.rook.io,
+# charts.external-secrets.io, docker.io and quay.io, refuses to start while
+# a sandbox exists and ends with make down.
 #
 # The tests run in file order, and each one starts from the state the one
 # before left. No test prints a key or the data of a Secret: keys are
 # compared by the sha256 of userKey, the client pair goes into files of
-# mode 600 in the test's directory, the root token into openbao-0 over
-# stdin, and the client certificate of sandbox-compute from the hub to
-# sandbox-compute over stdin.
+# mode 600 in the test's directory, and the root token into openbao-0 over
+# stdin.
 
 ROOT=$(cd "$BATS_TEST_DIRNAME/../.." && pwd)
 KUBECONFIG_DIR=$ROOT/.sandbox/kubeconfig
@@ -139,14 +139,22 @@ bao_read() {
 }
 
 # rotated: succeeds when the cinder key of the storage cluster is no longer
-# OLD_HASH and the Secrets of openstack on the management and the compute
-# cluster hold it.
+# OLD_HASH and the Secrets openstack/ceph-client-cinder on the management
+# and the compute cluster hold it.
 rotated() {
 	local new
 	new=$(key_hash storage rook-ceph rook-ceph-client-cinder)
 	[ "$new" != "$OLD_HASH" ] && [ "$new" != "$EMPTY_HASH" ] &&
 		[ "$(key_hash management openstack ceph-client-cinder)" = "$new" ] &&
-		[ "$(key_hash compute openstack sandbox-verify-cinder)" = "$new" ]
+		[ "$(key_hash compute openstack ceph-client-cinder)" = "$new" ]
+}
+
+# arrived: succeeds when openstack/ceph-client-cinder on sandbox-compute
+# holds the cinder key of the storage cluster.
+arrived() {
+	local hash
+	hash=$(key_hash compute openstack ceph-client-cinder)
+	[ "$hash" != "$EMPTY_HASH" ] && [ "$hash" = "$(key_hash storage rook-ceph rook-ceph-client-cinder)" ]
 }
 
 setup_file() {
@@ -161,7 +169,7 @@ clusters: [management, storage, compute]
 modules:
   management: [crds, controllers, loadbalancer, pki, openbao, openbao-remote-auth, ceph-keys]
   storage: [block-devices, rook-crds, rook-operator, ceph-cluster, controllers, key-push]
-  compute: [controllers]
+  compute: [access, controllers, ceph-libvirt-secret]
 EOF
 }
 
@@ -171,16 +179,16 @@ teardown_file() {
 	fi
 }
 
-@test "make up PROFILE=keys writes the API CAs and both client certificates before it waits, and brings 14 stages Ready on three clusters" {
+@test "make up PROFILE=keys writes the API CAs and both client certificates before it waits, and brings 16 stages Ready on three clusters" {
 	local configmap storage compute waiting
 	run sb_up
 	echo "$output"
 	[ "$status" -eq 0 ]
-	[[ ${lines[-4]} =~ ^up:\ 14\ stages\ Ready\ on\ 3\ clusters\ at\ latest@sha256:[0-9a-f]{64}$ ]]
+	[[ ${lines[-4]} =~ ^up:\ 16\ stages\ Ready\ on\ 3\ clusters\ at\ latest@sha256:[0-9a-f]{64}$ ]]
 	configmap=$(grep -nxF "up: writing the ConfigMap flux-system/openbao-remote-auth for sandbox-storage and sandbox-compute" <<<"$output" | cut -d : -f 1)
 	storage=$(grep -nxF "up: writing the Secret flux-system/openbao-client-storage" <<<"$output" | cut -d : -f 1)
 	compute=$(grep -nxF "up: writing the Secret flux-system/openbao-client-compute" <<<"$output" | cut -d : -f 1)
-	waiting=$(grep -nE '^up: waiting for 17 roots and stages to be Ready at ' <<<"$output" | cut -d : -f 1)
+	waiting=$(grep -nE '^up: waiting for 19 roots and stages to be Ready at ' <<<"$output" | cut -d : -f 1)
 	[ -n "$configmap" ] && [ -n "$storage" ] && [ -n "$compute" ] && [ -n "$waiting" ]
 	[ "$configmap" -lt "$storage" ]
 	[ "$configmap" -lt "$compute" ]
@@ -263,20 +271,14 @@ teardown_file() {
 	}
 }
 
-@test "with the scratch objects on sandbox-compute, read-ceph-client-cinder on kubernetes/hypervisor reads the cinder key within 120 s and is refused the cinder-backup key" {
-	kc management -n flux-system get secret openbao-client-compute -o json |
-		SERVER=$(server) yq ea '(select(fileIndex == 1) | .data) as $hub
-			| select(fileIndex == 0)
-			| (select(.kind == "Secret") | .data) = {"tls.crt": ($hub.OPENBAO_CLIENT_CRT_B64 | @base64d),
-				"tls.key": ($hub.OPENBAO_CLIENT_KEY_B64 | @base64d), "ca.crt": ($hub.OPENBAO_CA_B64 | @base64d)}
-			| (select(.kind == "SecretStore") | .spec.provider.vault.server) = strenv(SERVER)' "$COMPUTE_FIXTURE" - |
-		kc compute apply -f -
-	eventually 120 is_ready compute openstack externalsecrets.external-secrets.io sandbox-verify-cinder || {
-		refusal compute sandbox-verify-cinder
-		refusal compute sandbox-verify-openbao
+@test "through the module ceph-libvirt-secret, read-ceph-client-cinder on kubernetes/hypervisor reads the cinder key into openstack on sandbox-compute within 120 s and is refused the cinder-backup key" {
+	eventually 120 arrived || {
+		ready compute openstack externalsecrets.external-secrets.io ceph-client-cinder
+		refusal compute ceph-client-cinder
+		refusal compute openbao-ceph-store
 		false
 	}
-	[ "$(key_hash compute openstack sandbox-verify-cinder)" = "$(key_hash storage rook-ceph rook-ceph-client-cinder)" ]
+	kc compute apply -f "$COMPUTE_FIXTURE"
 	eventually 120 refused compute openstack externalsecrets.external-secrets.io sandbox-verify-cinder-backup "permission denied" || {
 		ready compute openstack externalsecrets.external-secrets.io sandbox-verify-cinder-backup
 		refusal compute sandbox-verify-cinder-backup
