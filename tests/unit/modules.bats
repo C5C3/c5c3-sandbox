@@ -833,7 +833,7 @@ LAB=vendor/cobaltcore/deploy/overlays/metal-stack/controlplane/controlplane-lab.
 	# No cpuMode, so Nova's default for the virt type applies.
 	[ "$(yq ea -o=json -I=0 'select(.kind == "NovaCompute") | .spec.libvirt' "$file")" = '{"virtType":"${COMPUTE_VIRT_TYPE}","imagesType":"qcow2"}' ]
 	[ "$(yq ea -o=json -I=0 'select(.kind == "NovaCompute") | .spec.extraConfig' "$file")" = \
-		"$(jq -n -c '["keystone_authtoken", "service_user", "placement", "neutron", "glance"] | map({key: ., value: {cafile: "/etc/nova/compute-config/ca.crt"}}) | from_entries')" ]
+		"$(jq -n -c '["keystone_authtoken", "service_user", "placement", "neutron", "glance", "cinder"] | map({key: ., value: {cafile: "/etc/nova/compute-config/ca.crt"}}) | from_entries')" ]
 }
 
 @test "the c5c3-operator depends on no release that controllers suspends" {

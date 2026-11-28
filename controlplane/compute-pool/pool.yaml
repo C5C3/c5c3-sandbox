@@ -52,7 +52,8 @@ spec:
 # the public catalog rows and Keystone on the Gateway, whose certificate the
 # sandbox CA signs, and carries that CA as the broker's ca.crt, mounted at
 # /etc/nova/compute-config. cafile, no owned key of the pool, points the
-# client sections of the services this pool reaches at it.
+# client sections of the services this pool reaches at it; nova-compute
+# calls Cinder to attach a volume.
 apiVersion: nova.openstack.c5c3.io/v1alpha1
 kind: NovaCompute
 metadata:
@@ -78,4 +79,6 @@ spec:
     neutron:
       cafile: /etc/nova/compute-config/ca.crt
     glance:
+      cafile: /etc/nova/compute-config/ca.crt
+    cinder:
       cafile: /etc/nova/compute-config/ca.crt
